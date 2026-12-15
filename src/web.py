@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import html
 import logging
 import re
 from collections import OrderedDict
@@ -14,6 +15,7 @@ from urllib.parse import urlencode
 
 from aiohttp import web
 from telegram import Update
+from telegram.constants import ParseMode
 from telegram.ext import Application
 
 from src.config import (
@@ -21,6 +23,7 @@ from src.config import (
     AUDIO_LANG_ORDER,
     AUDIO_RATE_OPTIONS,
     AUDIO_VOICE_OPTIONS,
+    BOT_ENGINES,
     SUPPORTED_LANGUAGES,
     TARGET_OPTIONS,
     TRANSLATION_MODES,
@@ -38,6 +41,7 @@ from src.language import (
     resolve_target_languages,
 )
 from src.state import UserPreferences, UserStateStore
+from src.telegram_webapp import TelegramWebAppUser, verify_telegram_init_data
 from src.translator import TranslatorService
 from src.tts import TTSService, is_audio_lang_enabled, resolve_auto_audio_items
 
@@ -74,11 +78,37 @@ class TeleWebApp:
         self._audio_bytes_cache: OrderedDict[str, bytes] = OrderedDict()
         self._max_audio_bytes_cache = max_audio_bytes_cache
         self.bot_transport_mode = bot_transport_mode
+        self.tg_app: Application | None = None
+
+    def attach_telegram_app(self, tg_app: Application) -> None:
+        """Store Telegram Application reference for Mini App send-to-chat integration."""
+        self.tg_app = tg_app
 
     def _has_telegram_token(self) -> bool:
         return self.settings.has_real_telegram_token()
 
-    def _serialize_status(self, prefs: UserPreferences) -> dict[str, Any]:
+    def _resolve_session_context(
+        self,
+        request: web.Request,
+        body: dict[str, Any] | None = None,
+    ) -> tuple[str, TelegramWebAppUser | None]:
+        init_data = (
+            request.headers.get("X-Telegram-Init-Data")
+            or request.query.get("init_data")
+            or (str(body.get("init_data") or "") if isinstance(body, dict) else "")
+        ).strip()
+        if init_data and self._has_telegram_token():
+            tg_user = verify_telegram_init_data(init_data, self.settings.telegram_bot_token)
+            if tg_user is not None:
+                return str(tg_user.id), tg_user
+        raw_session = body.get("session_id") if isinstance(body, dict) else request.query.get("session_id")
+        return _normalize_session_id(raw_session), None
+
+    def _serialize_status(
+        self,
+        prefs: UserPreferences,
+        tg_user: TelegramWebAppUser | None = None,
+    ) -> dict[str, Any]:
         has_ai = self.settings.has_ai_provider()
         return {
             "prefs": asdict(prefs),
@@ -89,12 +119,24 @@ class TeleWebApp:
             "audio_lang_order": list(AUDIO_LANG_ORDER),
             "audio_voice_options": AUDIO_VOICE_OPTIONS,
             "audio_rate_options": AUDIO_RATE_OPTIONS,
+            "bot_engines": BOT_ENGINES,
             "target_options": TARGET_OPTIONS,
             "modes": TRANSLATION_MODES,
             "has_ai": has_ai,
             "provider": self.settings.translation_provider if has_ai else "free-fallback",
             "telegram_configured": self._has_telegram_token(),
             "bot_mode": self.bot_transport_mode,
+            "web_app_url": self.settings.effective_web_app_url(),
+            "telegram_user": (
+                {
+                    "id": tg_user.id,
+                    "first_name": tg_user.first_name,
+                    "username": tg_user.username,
+                    "display_name": tg_user.display_name,
+                }
+                if tg_user is not None
+                else None
+            ),
         }
 
     @staticmethod
@@ -112,6 +154,7 @@ class TeleWebApp:
         secret_token: str = "",
     ) -> None:
         """Attach a Telegram Bot Webhook POST endpoint to the aiohttp app."""
+        self.attach_telegram_app(tg_app)
         normalized_path = path if path.startswith("/") else f"/{path}"
 
         async def handle_telegram_webhook(request: web.Request) -> web.Response:
@@ -145,6 +188,7 @@ class TeleWebApp:
         app.router.add_post("/api/chat", self.handle_chat)
         app.router.add_get("/api/audio/{token}", self.handle_audio)
         app.router.add_post("/api/tts", self.handle_tts)
+        app.router.add_post("/api/miniapp/send-to-chat", self.handle_miniapp_send_to_chat)
         if STATIC_DIR.exists():
             app.router.add_static("/static/", STATIC_DIR, show_index=False)
         return app
@@ -166,9 +210,9 @@ class TeleWebApp:
         )
 
     async def handle_status(self, request: web.Request) -> web.Response:
-        session_id = _normalize_session_id(request.query.get("session_id"))
+        session_id, tg_user = self._resolve_session_context(request)
         prefs = self.state.get_prefs(session_id)
-        return web.json_response(self._serialize_status(prefs))
+        return web.json_response(self._serialize_status(prefs, tg_user))
 
     async def handle_prefs(self, request: web.Request) -> web.Response:
         try:
@@ -179,7 +223,7 @@ class TeleWebApp:
         if not isinstance(body, dict):
             return web.json_response({"error": "Body phải là JSON object."}, status=400)
 
-        session_id = _normalize_session_id(body.get("session_id"))
+        session_id, tg_user = self._resolve_session_context(request, body)
         target_lang = body.get("target_lang")
         raw_target_langs = body.get("target_langs")
         mode = body.get("mode")
@@ -189,6 +233,7 @@ class TeleWebApp:
         raw_audio_langs = body.get("audio_langs")
         audio_voice = body.get("audio_voice")
         audio_rate = body.get("audio_rate")
+        bot_engine = body.get("bot_engine")
 
         if target_lang is not None and target_lang not in TARGET_OPTIONS:
             return web.json_response({"error": "Ngôn ngữ đích không hợp lệ."}, status=400)
@@ -222,6 +267,8 @@ class TeleWebApp:
             return web.json_response({"error": "Giọng đọc không hợp lệ (female, male)."}, status=400)
         if audio_rate is not None and audio_rate not in AUDIO_RATE_OPTIONS:
             return web.json_response({"error": "Tốc độ phát âm không hợp lệ (slow, normal, fast)."}, status=400)
+        if bot_engine is not None and bot_engine not in BOT_ENGINES:
+            return web.json_response({"error": "Bộ máy bot không hợp lệ (ai, basic)."}, status=400)
 
         prefs = self.state.update_prefs(
             session_id,
@@ -234,8 +281,9 @@ class TeleWebApp:
             audio_langs=parsed_audio_langs,
             audio_voice=audio_voice,
             audio_rate=audio_rate,
+            bot_engine=bot_engine,
         )
-        return web.json_response(self._serialize_status(prefs))
+        return web.json_response(self._serialize_status(prefs, tg_user))
 
     async def handle_chat(self, request: web.Request) -> web.Response:
         try:
@@ -251,10 +299,11 @@ class TeleWebApp:
             return web.json_response({"error": "Vui lòng nhập nội dung cần dịch."}, status=400)
 
         text = raw_message.strip()
-        session_id = _normalize_session_id(body.get("session_id"))
+        session_id, _ = self._resolve_session_context(request, body)
         prefs = self.state.get_prefs(session_id)
 
         effective_mode = prefs.mode
+        effective_engine = prefs.bot_engine
         effective_target_option = prefs.target_lang
         effective_target_langs: list[str] | None = prefs.target_langs
         translate_text = text
@@ -324,6 +373,10 @@ class TeleWebApp:
         if isinstance(mode_override, str) and mode_override in TRANSLATION_MODES:
             effective_mode = mode_override
 
+        engine_override = body.get("bot_engine")
+        if isinstance(engine_override, str) and engine_override in BOT_ENGINES:
+            effective_engine = engine_override
+
         source_lang = detect_language(translate_text)
         target_langs = resolve_target_languages(
             source_lang,
@@ -331,8 +384,18 @@ class TeleWebApp:
             effective_target_langs,
         )
 
+        translate_kwargs: dict[str, Any] = {}
+        if effective_engine == "basic":
+            translate_kwargs["use_ai"] = False
+
         try:
-            result = await self.translator.translate(translate_text, source_lang, target_langs, effective_mode)
+            result = await self.translator.translate(
+                translate_text,
+                source_lang,
+                target_langs,
+                effective_mode,
+                **translate_kwargs,
+            )
         except Exception as exc:
             logger.exception("TeleWeb translation error: %s", exc)
             return web.json_response(
@@ -440,6 +503,7 @@ class TeleWebApp:
                 ),
                 "corrected_source_audio_url": corrected_audio_url,
                 "used_ai": result.used_ai,
+                "bot_engine": effective_engine,
                 "mode": effective_mode,
                 "show_notes": prefs.show_notes,
                 "prefs": asdict(prefs),
@@ -486,6 +550,7 @@ class TeleWebApp:
                     "• /speak [vi|en|zh] <câu> — Phát âm trực tiếp câu theo ngôn ngữ chọn.",
                     "• /lang [auto|all|vi,en|...] — Bật/tắt linh hoạt từng ngôn ngữ đích (Việt / Anh / Trung).",
                     "• /mode — Chọn chế độ (Thông thường, Chuẩn ngữ pháp, Cả hai).",
+                    "• /engine [ai|basic] — Chuyển đổi giữa 🤖 Milo AI và ⚡ Milo Basic.",
                     "• /audio [auto|all|vi,zh|male|slow|on|off] — Chọn ngôn ngữ phát âm, giọng đọc & tốc độ.",
                     "• /notes — Bật/tắt giải thích ngữ pháp.",
                     "• /status — Xem trạng thái cài đặt hiện tại.",
@@ -612,24 +677,50 @@ class TeleWebApp:
                 ],
             }
 
+        if cmd in {"/engine", "/ai", "/basic"}:
+            requested = "ai" if cmd == "/ai" else ("basic" if cmd == "/basic" else arg.lower())
+            if requested and requested not in BOT_ENGINES:
+                return {
+                    "type": "command",
+                    "command": "engine",
+                    "title": "⚠️ Tham số /engine chưa hợp lệ",
+                    "lines": ["Chọn /engine ai hoặc /engine basic."],
+                    "prefs": asdict(prefs),
+                    "inline_actions": self._build_engine_actions(prefs.bot_engine),
+                }
+            if requested in BOT_ENGINES:
+                prefs = self.state.update_prefs(session_id, bot_engine=requested)
+            return {
+                "type": "command",
+                "command": "engine",
+                "title": f"🤖 Bộ máy hiện tại: {BOT_ENGINES[prefs.bot_engine]}",
+                "lines": [
+                    "• Milo AI: Dùng Gemini/OpenAI chuẩn ngữ pháp, giải thích chi tiết & Pinyin.",
+                    "• Milo Basic: Dùng Google/Bing + LanguageTool EN miễn phí, tốc độ nhanh.",
+                ],
+                "prefs": asdict(prefs),
+                "inline_actions": self._build_engine_actions(prefs.bot_engine),
+            }
+
         if cmd == "/status":
-            engine = (
-                f"🤖 AI ({self.settings.translation_provider})"
-                if self.settings.has_ai_provider()
-                else "🌐 Miễn phí (Google + LanguageTool EN)"
-            )
+            if prefs.bot_engine == "basic":
+                engine = "⚡ Milo Basic (Miễn phí nhanh: Google + LanguageTool EN)"
+            elif self.settings.has_ai_provider():
+                engine = f"🤖 Milo AI ({self.settings.translation_provider})"
+            else:
+                engine = "🤖 Milo AI (chưa có AI key -> tự dùng Basic fallback)"
             return {
                 "type": "command",
                 "command": "status",
                 "title": "📊 Trạng thái Milo Dịch Thuật",
                 "lines": [
+                    f"• Bot xử lý: {engine}",
                     f"• Ngôn ngữ đích: {format_target_langs_label(prefs.target_lang, prefs.target_langs)}",
                     f"• Chế độ dịch: {TRANSLATION_MODES[prefs.mode]}",
                     f"• Ngôn ngữ phát âm: {format_audio_langs_label(prefs.audio_langs, prefs.audio_lang_mode)}",
                     "• Tự động phát MP3 sau dịch: " + ("🔊 Bật" if prefs.auto_audio else "🔇 Tắt (chỉ phát khi bấm 🔊 / /speak)"),
                     f"• Giọng & tốc độ đọc: {AUDIO_VOICE_OPTIONS[prefs.audio_voice]} • {AUDIO_RATE_OPTIONS[prefs.audio_rate]}",
                     "• Giải thích ngữ pháp: " + ("📝 Hiện" if prefs.show_notes else "🙈 Ẩn"),
-                    f"• Bộ máy ngữ pháp: {engine}",
                 ],
                 "prefs": asdict(prefs),
                 "inline_actions": [],
@@ -688,6 +779,17 @@ class TeleWebApp:
                 "active": code == current,
             }
             for code, label in TRANSLATION_MODES.items()
+        ]
+
+    def _build_engine_actions(self, current: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "kind": "bot_engine",
+                "value": code,
+                "label": ("✅ " if code == current else "") + label,
+                "active": code == current,
+            }
+            for code, label in BOT_ENGINES.items()
         ]
 
     def _build_audio_actions(self, prefs: UserPreferences) -> list[dict[str, Any]]:
@@ -858,3 +960,71 @@ class TeleWebApp:
             return web.json_response({"error": "Tạo âm thanh thất bại."}, status=502)
 
         return web.Response(body=audio_bytes, content_type="audio/mpeg")
+
+    async def handle_miniapp_send_to_chat(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Dữ liệu JSON không hợp lệ."}, status=400)
+
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Body phải là JSON object."}, status=400)
+
+        _, tg_user = self._resolve_session_context(request, body)
+        if tg_user is None:
+            return web.json_response(
+                {"error": "Cần mở từ Telegram Mini App hợp lệ để gửi vào chat."},
+                status=401,
+            )
+        if self.tg_app is None:
+            return web.json_response(
+                {"error": "Telegram Bot chưa được gắn với máy chủ TeleWeb này."},
+                status=503,
+            )
+
+        raw_text = str(body.get("text") or "").strip()
+        original_text = str(body.get("original_text") or "").strip()
+        translations = body.get("translations")
+
+        if isinstance(translations, list) and original_text:
+            src_code = str(body.get("source_lang") or "")
+            src_info = SUPPORTED_LANGUAGES.get(src_code, {"flag": "🌐", "name": src_code or "Nguồn"})
+            lines = [
+                "📱 <b>Gửi từ TeleWeb Mini App</b>",
+                f"<b>{src_info['flag']} Nguồn ({html.escape(src_info['name'])})</b>",
+                f"<code>{html.escape(original_text)}</code>",
+            ]
+            corrected = str(body.get("corrected_source") or "").strip()
+            if corrected and corrected != original_text:
+                lines.append(f"✍️ <b>Chuẩn ngữ pháp:</b> <code>{html.escape(corrected)}</code>")
+
+            for item in translations:
+                if not isinstance(item, dict):
+                    continue
+                tgt_code = str(item.get("target_lang") or "")
+                tgt_info = SUPPORTED_LANGUAGES.get(tgt_code, {"flag": "🌐", "name": tgt_code})
+                lines.append("")
+                lines.append(f"<b>{tgt_info['flag']} {html.escape(tgt_info['name'])}</b>")
+                if item.get("normal_text"):
+                    lines.append(f"⚡ <b>Thông thường:</b>\n<code>{html.escape(str(item['normal_text']))}</code>")
+                if item.get("grammar_text"):
+                    lines.append(f"✨ <b>Chuẩn ngữ pháp:</b>\n<code>{html.escape(str(item['grammar_text']))}</code>")
+                if item.get("pinyin"):
+                    lines.append(f"🔤 <b>Pinyin:</b> <code>{html.escape(str(item['pinyin']))}</code>")
+            msg_html = "\n".join(lines)[:3900]
+        elif raw_text:
+            msg_html = f"📱 <b>Gửi từ TeleWeb Mini App:</b>\n<code>{html.escape(raw_text[:3500])}</code>"
+        else:
+            return web.json_response({"error": "Không có nội dung để gửi vào chat."}, status=400)
+
+        try:
+            await self.tg_app.bot.send_message(
+                chat_id=tg_user.id,
+                text=msg_html,
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception as exc:
+            logger.warning("Mini App send-to-chat failed for user %s: %s", tg_user.id, exc)
+            return web.json_response({"error": "Không thể gửi tin nhắn vào chat Telegram lúc này."}, status=502)
+
+        return web.json_response({"ok": True, "chat_id": tg_user.id})

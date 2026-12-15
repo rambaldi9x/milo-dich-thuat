@@ -12,6 +12,9 @@
   }
 
   const sessionId = getSessionId();
+  const tgWebApp = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+  const tgInitData = tgWebApp && typeof tgWebApp.initData === "string" ? tgWebApp.initData : "";
+
   const messagesViewport = document.getElementById("messagesViewport");
   const messagesList = document.getElementById("messagesList");
   const typingIndicator = document.getElementById("typingIndicator");
@@ -27,17 +30,27 @@
   const audioRateSelect = document.getElementById("audioRateSelect");
   const showNotesToggle = document.getElementById("showNotesToggle");
   const engineStatusCard = document.getElementById("engineStatusCard");
+  const headerAvatar = document.getElementById("headerAvatar");
+  const headerTitle = document.getElementById("headerTitle");
   const headerStatus = document.getElementById("headerStatus");
-  const sidebarPreview = document.getElementById("sidebarPreview");
+  const sidebarPreviewAi = document.getElementById("sidebarPreviewAi");
+  const sidebarPreviewBasic = document.getElementById("sidebarPreviewBasic");
+  const miniAppChip = document.getElementById("miniAppChip");
+  const brandSubtitle = document.getElementById("brandSubtitle");
   const themeToggleBtn = document.getElementById("themeToggleBtn");
   const sidebar = document.getElementById("sidebar");
+  const sidebarBackdrop = document.getElementById("sidebarBackdrop");
   const sidebarToggleBtn = document.getElementById("sidebarToggleBtn");
+  const sidebarCloseBtn = document.getElementById("sidebarCloseBtn");
   const statusBtn = document.getElementById("statusBtn");
   const clearChatBtn = document.getElementById("clearChatBtn");
   const globalAudio = document.getElementById("globalAudio");
 
   let audioQueue = [];
   let isPlayingQueue = false;
+  let activeThreadEngine = "ai";
+  const engineThreads = { ai: null, basic: null };
+  let verifiedTelegramUser = null;
   let currentPrefs = {
     target_lang: "auto",
     target_langs: ["vi", "en", "zh-CN"],
@@ -48,31 +61,75 @@
     audio_langs: ["vi", "en", "zh-CN"],
     audio_voice: "female",
     audio_rate: "normal",
+    bot_engine: "ai",
   };
 
-  if (window.Telegram && window.Telegram.WebApp) {
+  function apiFetch(url, options = {}) {
+    const headers = { ...(options.headers || {}) };
+    if (tgInitData) {
+      headers["X-Telegram-Init-Data"] = tgInitData;
+    }
+    return fetch(url, { ...options, headers });
+  }
+
+  function setSidebarOpen(open) {
+    if (!sidebar) return;
+    sidebar.classList.toggle("open", open);
+    if (sidebarBackdrop) {
+      sidebarBackdrop.classList.toggle("hidden", !open);
+    }
+  }
+
+  function applyTheme(theme, persist = true) {
+    document.documentElement.setAttribute("data-theme", theme);
+    themeToggleBtn.textContent = theme === "dark" ? "☀️" : "🌙";
+    if (persist) {
+      localStorage.setItem(THEME_KEY, theme);
+    }
+  }
+
+  if (tgWebApp) {
     try {
-      window.Telegram.WebApp.ready();
-      window.Telegram.WebApp.expand();
+      tgWebApp.ready();
+      tgWebApp.expand();
+      if (tgInitData && miniAppChip) {
+        miniAppChip.classList.remove("hidden");
+      }
+      if (!localStorage.getItem(THEME_KEY) && tgWebApp.colorScheme) {
+        applyTheme(tgWebApp.colorScheme === "dark" ? "dark" : "light", false);
+      }
+      if (typeof tgWebApp.onEvent === "function") {
+        tgWebApp.onEvent("themeChanged", () => {
+          if (!localStorage.getItem(THEME_KEY) && tgWebApp.colorScheme) {
+            applyTheme(tgWebApp.colorScheme === "dark" ? "dark" : "light", false);
+          }
+        });
+      }
     } catch (_) {}
   }
 
-  function applyTheme(theme) {
-    document.documentElement.setAttribute("data-theme", theme);
-    themeToggleBtn.textContent = theme === "dark" ? "☀️" : "🌙";
-    localStorage.setItem(THEME_KEY, theme);
+  const savedTheme = localStorage.getItem(THEME_KEY);
+  if (savedTheme) {
+    applyTheme(savedTheme, false);
+  } else if (!tgWebApp || !tgWebApp.colorScheme) {
+    applyTheme("light", false);
   }
 
-  applyTheme(localStorage.getItem(THEME_KEY) || "light");
   themeToggleBtn.addEventListener("click", () => {
     const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
-    applyTheme(next);
+    applyTheme(next, true);
   });
 
   if (sidebarToggleBtn) {
     sidebarToggleBtn.addEventListener("click", () => {
-      sidebar.classList.toggle("open");
+      setSidebarOpen(!sidebar.classList.contains("open"));
     });
+  }
+  if (sidebarCloseBtn) {
+    sidebarCloseBtn.addEventListener("click", () => setSidebarOpen(false));
+  }
+  if (sidebarBackdrop) {
+    sidebarBackdrop.addEventListener("click", () => setSidebarOpen(false));
   }
 
   function nowTime() {
@@ -189,31 +246,59 @@
       });
     }
 
+    if (statusData.telegram_user) {
+      verifiedTelegramUser = statusData.telegram_user;
+      if (miniAppChip) miniAppChip.classList.remove("hidden");
+      if (brandSubtitle) {
+        brandSubtitle.textContent = `Mini App • ${statusData.telegram_user.display_name || "Telegram"}`;
+      }
+    }
+
+    const activeEngine = currentPrefs.bot_engine === "basic" ? "basic" : "ai";
+    document.querySelectorAll("[data-bot-engine]").forEach((el) => {
+      el.classList.toggle("active", el.getAttribute("data-bot-engine") === activeEngine);
+    });
+    if (headerAvatar) {
+      headerAvatar.textContent = activeEngine === "basic" ? "⚡" : "🤖";
+      headerAvatar.classList.toggle("avatar-bot", activeEngine === "ai");
+      headerAvatar.classList.toggle("avatar-basic", activeEngine === "basic");
+    }
+    if (headerTitle) {
+      headerTitle.textContent = activeEngine === "basic" ? "Milo Basic" : "Milo AI";
+    }
+
     if (typeof statusData.has_ai === "boolean") {
       const aiLabel = statusData.has_ai
-        ? `🤖 AI chuẩn ngữ pháp (${escapeHtml(statusData.provider)})`
-        : "🌐 Miễn phí (Google + LanguageTool EN)";
-      const tgLabel = statusData.telegram_configured
-        ? "Telegram Bot: Đã cấu hình"
-        : "Telegram Bot: Chế độ TeleWeb độc lập";
+        ? `🤖 AI (${escapeHtml(statusData.provider)})`
+        : "🌐 Basic fallback (chưa có AI key)";
+      const tgLabel = verifiedTelegramUser
+        ? `Mini App: Đồng bộ @${escapeHtml(verifiedTelegramUser.username || String(verifiedTelegramUser.id))}`
+        : (statusData.telegram_configured
+          ? "Telegram Bot: Đã cấu hình"
+          : "Telegram Bot: TeleWeb độc lập");
 
       engineStatusCard.innerHTML = `
-        <div class="status-line"><span class="dot online"></span> <strong>TeleWeb Online</strong></div>
-        <div>Bộ máy: ${aiLabel}</div>
+        <div class="status-line"><span class="dot online"></span> <strong>${activeEngine === "basic" ? "Milo Basic" : "Milo AI"} Online</strong></div>
+        <div>Bộ máy AI: ${aiLabel}</div>
         <div>${tgLabel}</div>
       `;
     }
-    headerStatus.textContent = `bot • Dịch: ${formatTargetSummary(currentPrefs)}`;
     const audioLangCount = Array.isArray(currentPrefs.audio_langs) ? currentPrefs.audio_langs.length : 3;
     const audioBadge = currentPrefs.auto_audio
-      ? (isAudioAuto ? "🔊 Tự phát (Tự động)" : `🔊 Tự phát (${audioLangCount} ngôn ngữ)`)
+      ? (isAudioAuto ? "🔊 Tự phát" : `🔊 Tự phát (${audioLangCount})`)
       : "🔇 Bấm 🔊 để nghe";
-    sidebarPreview.textContent = `${modeSelect.options[modeSelect.selectedIndex]?.text || currentPrefs.mode} • ${audioBadge}`;
+    headerStatus.textContent = `${activeEngine === "basic" ? "basic" : "ai"} • Dịch: ${formatTargetSummary(currentPrefs)} • ${audioBadge}`;
+    if (sidebarPreviewAi) {
+      sidebarPreviewAi.textContent = `${modeSelect.options[modeSelect.selectedIndex]?.text || currentPrefs.mode} • AI`;
+    }
+    if (sidebarPreviewBasic) {
+      sidebarPreviewBasic.textContent = `Nhanh • Miễn phí • ${audioBadge}`;
+    }
   }
 
   async function loadStatus() {
     try {
-      const resp = await fetch(`/api/status?session_id=${encodeURIComponent(sessionId)}`);
+      const resp = await apiFetch(`/api/status?session_id=${encodeURIComponent(sessionId)}`);
       if (!resp.ok) return;
       const data = await resp.json();
       syncPrefsUI(data);
@@ -224,7 +309,7 @@
 
   async function updatePrefs(patch) {
     try {
-      const resp = await fetch("/api/prefs", {
+      const resp = await apiFetch("/api/prefs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session_id: sessionId, ...patch }),
@@ -237,6 +322,45 @@
       console.error("Failed to update prefs:", err);
       return null;
     }
+  }
+
+  function saveCurrentThreadNodes() {
+    const nodes = Array.from(messagesList.childNodes);
+    engineThreads[activeThreadEngine] = nodes;
+  }
+
+  async function switchBotEngine(nextEngine) {
+    if (nextEngine !== "ai" && nextEngine !== "basic") return;
+    setSidebarOpen(false);
+    if (nextEngine === activeThreadEngine) {
+      await updatePrefs({ bot_engine: nextEngine });
+      return;
+    }
+
+    saveCurrentThreadNodes();
+    activeThreadEngine = nextEngine;
+    messagesList.innerHTML = "";
+
+    const existingNodes = engineThreads[nextEngine];
+    if (Array.isArray(existingNodes) && existingNodes.length > 0) {
+      existingNodes.forEach((n) => messagesList.appendChild(n));
+      scrollToBottom();
+    } else {
+      messagesList.innerHTML = `<div class="date-divider"><span>${nextEngine === "basic" ? "Milo Basic — Nhanh & Miễn phí" : "Milo AI — Chuẩn ngữ pháp"}</span></div>`;
+      appendCommandBubble({
+        title: nextEngine === "basic" ? "⚡ Đã chuyển sang Milo Basic" : "🤖 Đã chuyển sang Milo AI",
+        lines: nextEngine === "basic"
+          ? [
+              "Milo Basic sử dụng Google/Bing Translate + LanguageTool EN miễn phí.",
+              "Phản hồi nhanh, không tiêu tốn quota AI.",
+            ]
+          : [
+              "Milo AI sử dụng Gemini/OpenAI để sửa ngữ pháp chi tiết, giải thích Tiếng Việt & Pinyin.",
+            ],
+        inline_actions: [],
+      });
+    }
+    await updatePrefs({ bot_engine: nextEngine });
   }
 
   async function toggleTargetLang(langCode) {
@@ -310,6 +434,8 @@
         isActive = prefs.mode === rawVal;
       } else if (kind === "show_notes") {
         isActive = Boolean(prefs.show_notes) === (rawVal === "true");
+      } else if (kind === "bot_engine") {
+        isActive = (prefs.bot_engine || "ai") === rawVal;
       }
       b.classList.toggle("active", isActive);
       const clean = b.textContent.replace(/^✅\s*/, "");
@@ -469,7 +595,10 @@
       });
     }
 
-    htmlParts.push(`<div class="bubble-meta"><span>${data.used_ai ? "🤖 AI" : "🌐 Free"}</span> • <span>${nowTime()}</span></div>`);
+    const engineBadge = data.bot_engine === "basic"
+      ? "⚡ Milo Basic"
+      : (data.used_ai ? "🤖 Milo AI" : "🤖 AI (Basic fallback)");
+    htmlParts.push(`<div class="bubble-meta"><span>${engineBadge}</span> • <span>${nowTime()}</span></div>`);
     bubble.innerHTML = htmlParts.join("");
 
     kb.innerHTML = "";
@@ -497,6 +626,42 @@
       kb.appendChild(copyBtn);
     }
 
+    if (tgInitData) {
+      const sendTgBtn = document.createElement("button");
+      sendTgBtn.className = "inline-btn";
+      sendTgBtn.textContent = "📨 Gửi vào Telegram";
+      sendTgBtn.addEventListener("click", async () => {
+        sendTgBtn.disabled = true;
+        sendTgBtn.textContent = "⏳ Đang gửi...";
+        try {
+          const resp = await apiFetch("/api/miniapp/send-to-chat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              original_text: data.original_text,
+              source_lang: data.source_lang,
+              corrected_source: data.corrected_source,
+              translations: data.translations,
+              mode: data.mode,
+            }),
+          });
+          if (resp.ok) {
+            sendTgBtn.textContent = "✅ Đã gửi chat";
+          } else {
+            sendTgBtn.textContent = "⚠️ Gửi lỗi";
+          }
+        } catch (_) {
+          sendTgBtn.textContent = "⚠️ Gửi lỗi";
+        } finally {
+          setTimeout(() => {
+            sendTgBtn.disabled = false;
+            sendTgBtn.textContent = "📨 Gửi vào Telegram";
+          }, 1800);
+        }
+      });
+      kb.appendChild(sendTgBtn);
+    }
+
     [
       ["normal", "⚡ Thường"],
       ["grammar", "✨ Chuẩn"],
@@ -508,12 +673,13 @@
       mBtn.addEventListener("click", async () => {
         if (data.mode === modeCode) return;
         try {
-          const resp = await fetch("/api/chat", {
+          const resp = await apiFetch("/api/chat", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               message: data.original_text,
               mode: modeCode,
+              bot_engine: data.bot_engine || currentPrefs.bot_engine,
               session_id: sessionId,
               suppress_auto_audio: true,
             }),
@@ -582,14 +748,14 @@
       messageInput.value = "";
       messageInput.style.height = "auto";
     }
-    sidebar.classList.remove("open");
+    setSidebarOpen(false);
 
     appendUserBubble(text);
     typingIndicator.classList.remove("hidden");
     sendBtn.disabled = true;
 
     try {
-      const resp = await fetch("/api/chat", {
+      const resp = await apiFetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ message: text, session_id: sessionId }),
@@ -658,6 +824,18 @@
     showNotesToggle.addEventListener("change", () => updatePrefs({ show_notes: showNotesToggle.checked }));
   }
 
+  document.querySelectorAll("[data-bot-engine]").forEach((el) => {
+    el.addEventListener("click", () => {
+      switchBotEngine(el.getAttribute("data-bot-engine"));
+    });
+    el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        switchBotEngine(el.getAttribute("data-bot-engine"));
+      }
+    });
+  });
+
   document.querySelectorAll(".kb-btn").forEach((btn) => {
     btn.addEventListener("click", () => sendMessage(btn.getAttribute("data-command")));
   });
@@ -669,14 +847,16 @@
   statusBtn.addEventListener("click", () => sendMessage("/status"));
   clearChatBtn.addEventListener("click", async () => {
     messagesList.innerHTML = `<div class="date-divider"><span>Hôm nay</span></div>`;
+    engineThreads[activeThreadEngine] = null;
     await sendMessage("/start");
   });
 
   // Boot: load preferences & show welcome message
   (async () => {
     await loadStatus();
+    activeThreadEngine = currentPrefs.bot_engine === "basic" ? "basic" : "ai";
     try {
-      const resp = await fetch("/api/chat", {
+      const resp = await apiFetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ message: "/start", session_id: sessionId }),

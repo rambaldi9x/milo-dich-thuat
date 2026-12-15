@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import html
 import io
+import json
 import logging
 import re
 from telegram import (
@@ -15,8 +16,10 @@ from telegram import (
     InlineQueryResultArticle,
     InputTextMessageContent,
     KeyboardButton,
+    MenuButtonWebApp,
     ReplyKeyboardMarkup,
     Update,
+    WebAppInfo,
 )
 from telegram.constants import ChatAction, ChatType, ParseMode
 from telegram.error import BadRequest
@@ -34,6 +37,7 @@ from src.config import (
     AUDIO_LANG_ORDER,
     AUDIO_RATE_OPTIONS,
     AUDIO_VOICE_OPTIONS,
+    BOT_ENGINES,
     SUPPORTED_LANGUAGES,
     TARGET_OPTIONS,
     TRANSLATION_MODES,
@@ -62,23 +66,31 @@ BTN_HELP = "❓ Hướng dẫn"
 
 BOT_COMMANDS = [
     BotCommand("start", "Bắt đầu & xem cài đặt"),
+    BotCommand("app", "Mở giao diện TeleWeb Mini App"),
     BotCommand("dich", "Dịch nhanh câu hoặc tin nhắn trả lời"),
     BotCommand("fix", "Sửa lỗi ngữ pháp & dịch chuẩn"),
     BotCommand("speak", "Phát âm trực tiếp câu hoặc tin nhắn trả lời"),
     BotCommand("lang", "Chọn ngôn ngữ đích (Việt / Anh / Trung)"),
     BotCommand("mode", "Chọn chế độ (Thông thường / Chuẩn ngữ pháp / Cả hai)"),
+    BotCommand("engine", "Chuyển đổi Bot AI / Bot Basic"),
     BotCommand("audio", "Chọn ngôn ngữ phát âm, giọng đọc & tốc độ"),
     BotCommand("status", "Xem cấu hình hiện tại"),
     BotCommand("help", "Hướng dẫn sử dụng"),
 ]
 
-MAIN_REPLY_KEYBOARD = ReplyKeyboardMarkup(
-    [
+
+def build_main_reply_keyboard(web_app_url: str = "") -> ReplyKeyboardMarkup:
+    rows = [
         [KeyboardButton(BTN_LANG), KeyboardButton(BTN_MODE)],
         [KeyboardButton(BTN_AUDIO), KeyboardButton(BTN_HELP)],
-    ],
-    resize_keyboard=True,
-)
+    ]
+    cleaned = (web_app_url or "").strip()
+    if cleaned.startswith("https://"):
+        rows.append([KeyboardButton("🌐 Mở TeleWeb Mini App", web_app=WebAppInfo(url=cleaned))])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
+
+MAIN_REPLY_KEYBOARD = build_main_reply_keyboard()
 
 _MAX_VOICE_BYTES = 10 * 1024 * 1024
 _DEFAULT_BOT_USERNAME = "milo_dich_thuat_2026_bot"
@@ -192,6 +204,14 @@ def build_mode_keyboard(current: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+def build_engine_keyboard(current: str) -> InlineKeyboardMarkup:
+    rows = []
+    for code, label in BOT_ENGINES.items():
+        prefix = "✅ " if code == current else ""
+        rows.append([InlineKeyboardButton(f"{prefix}{label}", callback_data=f"set_engine:{code}")])
+    return InlineKeyboardMarkup(rows)
+
+
 def build_audio_keyboard(prefs: UserPreferences | bool) -> InlineKeyboardMarkup:
     if isinstance(prefs, bool):
         auto_audio = prefs
@@ -285,15 +305,20 @@ def format_status_summary(prefs: UserPreferences, has_ai: bool) -> str:
     voice_label = AUDIO_VOICE_OPTIONS.get(prefs.audio_voice, prefs.audio_voice)
     rate_label = AUDIO_RATE_OPTIONS.get(prefs.audio_rate, prefs.audio_rate)
     notes_label = "📝 Hiện giải thích ngữ pháp" if prefs.show_notes else "🙈 Ẩn giải thích ngữ pháp"
-    engine_label = "🤖 AI chuẩn ngữ pháp" if has_ai else "🌐 Miễn phí (Google + LanguageTool EN)"
+    if prefs.bot_engine == "basic":
+        engine_label = "⚡ Milo Basic (Miễn phí nhanh — Google + LanguageTool EN)"
+    elif has_ai:
+        engine_label = "🤖 Milo AI (AI chuẩn ngữ pháp)"
+    else:
+        engine_label = "🤖 Milo AI (chưa có AI key -> tự dùng Basic fallback)"
     return (
+        f"• <b>Bot xử lý:</b> {_escape(engine_label)}\n"
         f"• <b>Ngôn ngữ đích:</b> {_escape(lang_label)}\n"
         f"• <b>Chế độ dịch:</b> {_escape(mode_label)}\n"
         f"• <b>Ngôn ngữ phát âm:</b> {_escape(audio_langs_label)}\n"
         f"• <b>Tự động gửi MP3:</b> {_escape(audio_label)}\n"
         f"• <b>Giọng &amp; tốc độ đọc:</b> {_escape(voice_label)} • {_escape(rate_label)}\n"
-        f"• <b>Giải thích:</b> {_escape(notes_label)}\n"
-        f"• <b>Bộ máy ngữ pháp:</b> {_escape(engine_label)}"
+        f"• <b>Giải thích:</b> {_escape(notes_label)}"
     )
 
 
@@ -350,9 +375,11 @@ class MiloTranslatorBot:
         app = Application.builder().token(self.settings.telegram_bot_token).build()
 
         app.add_handler(CommandHandler("start", self.cmd_start))
+        app.add_handler(CommandHandler(["app", "web", "miniapp"], self.cmd_app))
         app.add_handler(CommandHandler("help", self.cmd_help))
         app.add_handler(CommandHandler("lang", self.cmd_lang))
         app.add_handler(CommandHandler("mode", self.cmd_mode))
+        app.add_handler(CommandHandler("engine", self.cmd_engine))
         app.add_handler(CommandHandler("audio", self.cmd_audio))
         app.add_handler(CommandHandler("status", self.cmd_status))
         app.add_handler(CommandHandler(["dich", "translate"], self.cmd_dich))
@@ -361,26 +388,48 @@ class MiloTranslatorBot:
 
         app.add_handler(CallbackQueryHandler(self.handle_callback))
         app.add_handler(InlineQueryHandler(self.handle_inline_query))
+        app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, self.handle_web_app_data))
         app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, self.handle_voice))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_text))
         app.add_error_handler(self.handle_error)
         return app
 
+    def _main_reply_keyboard(self) -> ReplyKeyboardMarkup:
+        return build_main_reply_keyboard(self.settings.effective_web_app_url())
+
     async def handle_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.exception("Unhandled Telegram update error: %s", getattr(context, "error", None))
 
     async def register_commands(self, app: Application) -> None:
-        """Register slash command menu for Telegram clients (including web.telegram.org)."""
+        """Register slash command menu and optional Mini App menu button for Telegram clients."""
         try:
             await app.bot.set_my_commands(BOT_COMMANDS)
         except Exception as exc:
             logger.warning("Could not register Telegram bot commands: %s", exc)
+
+        web_app_url = self.settings.effective_web_app_url()
+        if web_app_url:
+            try:
+                await app.bot.set_chat_menu_button(
+                    menu_button=MenuButtonWebApp(
+                        text="🌐 TeleWeb",
+                        web_app=WebAppInfo(url=web_app_url),
+                    )
+                )
+            except Exception as exc:
+                logger.warning("Could not register Telegram Mini App menu button: %s", exc)
 
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.effective_user or not update.message:
             return
         prefs = self.state.get_prefs(update.effective_user.id)
         bot_uname = _escape(_bot_username(context))
+        web_app_url = self.settings.effective_web_app_url()
+        miniapp_line = (
+            "5️⃣ <b>TeleWeb Mini App:</b> Bấm nút <b>🌐 TeleWeb</b> ở góc ô chat hoặc dùng <code>/app</code> để mở giao diện TeleWeb ngay trong Telegram!\n\n"
+            if web_app_url
+            else "\n"
+        )
         welcome = (
             "👋 Xin chào! Tôi là <b>Milo Dịch Thuật</b>.\n"
             "Tôi hỗ trợ dịch 3 ngôn ngữ: 🇻🇳 <b>Tiếng Việt</b> • 🇺🇸 <b>Tiếng Anh</b> • 🇨🇳 <b>Tiếng Trung</b>\n\n"
@@ -388,7 +437,8 @@ class MiloTranslatorBot:
             "1️⃣ <b>Dịch thông thường:</b> Nhanh, sát nghĩa gốc.\n"
             "2️⃣ <b>Dịch chuẩn ngữ pháp:</b> Sửa lỗi câu gốc (gạch lỗi sai & chuẩn hóa) + dịch tự nhiên.\n"
             "3️⃣ <b>Âm thanh theo yêu cầu:</b> Chọn linh hoạt ngôn ngữ phát âm, giọng nam/nữ, tốc độ đọc. Chỉ gửi file MP3 khi bạn bấm nút 🔊 hoặc dùng <code>/speak</code> (không spam file sau mỗi câu).\n"
-            f"4️⃣ <b>Dùng mọi nơi (Inline):</b> Gõ <code>@{bot_uname} câu cần dịch</code> ngay trong chat khác.\n\n"
+            f"4️⃣ <b>Dùng mọi nơi (Inline):</b> Gõ <code>@{bot_uname} câu cần dịch</code> ngay trong chat khác.\n"
+            f"{miniapp_line}"
             "<b>Cài đặt hiện tại của bạn:</b>\n"
             f"{format_status_summary(prefs, self.settings.has_ai_provider())}\n\n"
             "👉 Hãy gửi văn bản hoặc tin nhắn thoại bất kỳ để bắt đầu (chạm vào bản dịch để copy nhanh)!"
@@ -396,7 +446,40 @@ class MiloTranslatorBot:
         await update.message.reply_text(
             welcome,
             parse_mode=ParseMode.HTML,
-            reply_markup=MAIN_REPLY_KEYBOARD,
+            reply_markup=self._main_reply_keyboard(),
+        )
+
+    async def cmd_app(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        web_app_url = self.settings.effective_web_app_url()
+        if web_app_url:
+            markup = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "🌐 Mở TeleWeb Mini App",
+                            web_app=WebAppInfo(url=web_app_url),
+                        )
+                    ]
+                ]
+            )
+            await update.message.reply_text(
+                "📱 <b>Milo Dịch Thuật — TeleWeb Mini App</b>\n"
+                "Mở giao diện TeleWeb đầy đủ ngay trong Telegram (chuyển đổi 🤖 Milo AI / ⚡ Milo Basic, "
+                "bảng cấu hình nhanh, câu mẫu, Dark/Light mode, đồng bộ cài đặt 1:1 với bot):",
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+            )
+            return
+
+        local_url = f"http://{self.settings.web_host}:{self.settings.web_port}"
+        await update.message.reply_text(
+            "🌐 <b>TeleWeb đang chạy ở chế độ Local:</b>\n"
+            f"• Địa chỉ trình duyệt: <code>{_escape(local_url)}</code>\n"
+            "• Để nhúng làm <b>Telegram Mini App</b> trực tiếp trên <code>web.telegram.org</code>, "
+            "cần URL HTTPS công khai (Render hoặc <code>TELEGRAM_WEBAPP_URL=https://...</code>).",
+            parse_mode=ParseMode.HTML,
         )
 
     async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -411,7 +494,9 @@ class MiloTranslatorBot:
             "• <code>/speak [vi|en|zh] &lt;câu&gt;</code> — Phát âm trực tiếp bằng Việt / Anh / Trung (hoặc Reply rồi gõ <code>/speak</code>).\n"
             "• <code>/lang [auto|all|vi,en|...]</code> — Bật/tắt linh hoạt từng ngôn ngữ đích (Việt / Anh / Trung) hoặc chọn Tự động.\n"
             "• <code>/mode</code> — Chọn chế độ: ⚡ Thông thường / ✨ Chuẩn ngữ pháp / 🔄 Cả hai.\n"
+            "• <code>/engine [ai|basic]</code> — Chuyển đổi giữa 🤖 Milo AI và ⚡ Milo Basic.\n"
             "• <code>/audio [auto|all|vi,zh|male|slow|on|off]</code> — Chọn ngôn ngữ phát âm, giọng đọc, tốc độ (mặc định chỉ gửi MP3 khi bấm 🔊).\n"
+            "• <code>/app</code> — Mở giao diện TeleWeb Mini App ngay trong Telegram.\n"
             "• <code>/status</code> — Xem cài đặt hiện tại.\n"
             f"• <b>Inline Mode:</b> Gõ <code>@{bot_uname} nội dung</code> ở bất kỳ cuộc trò chuyện nào.\n\n"
             "💡 Chạm vào khung <code>code</code> để sao chép nhanh bản dịch, hoặc dùng các nút bên dưới tin nhắn để đổi chế độ & nghe phát âm."
@@ -419,7 +504,7 @@ class MiloTranslatorBot:
         await update.message.reply_text(
             help_text,
             parse_mode=ParseMode.HTML,
-            reply_markup=MAIN_REPLY_KEYBOARD,
+            reply_markup=self._main_reply_keyboard(),
         )
 
     async def cmd_lang(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -458,6 +543,29 @@ class MiloTranslatorBot:
             "⚙️ <b>Chọn chế độ dịch:</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=build_mode_keyboard(prefs.mode),
+        )
+
+    async def cmd_engine(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_user or not update.message:
+            return
+        user_id = update.effective_user.id
+        args = [str(a).strip().lower() for a in (getattr(context, "args", None) or []) if str(a).strip()]
+        if args:
+            chosen = args[0]
+            if chosen not in BOT_ENGINES:
+                await update.message.reply_text(
+                    "⚠️ Tham số <code>/engine</code> chưa hợp lệ. Chọn <code>/engine ai</code> hoặc <code>/engine basic</code>.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            self.state.update_prefs(user_id, bot_engine=chosen)
+
+        prefs = self.state.get_prefs(user_id)
+        await update.message.reply_text(
+            "🤖 <b>Chọn bộ máy xử lý (Bot AI / Bot Basic):</b>\n"
+            f"• <b>Đang dùng:</b> {_escape(BOT_ENGINES[prefs.bot_engine])}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=build_engine_keyboard(prefs.bot_engine),
         )
 
     async def cmd_audio(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -529,7 +637,7 @@ class MiloTranslatorBot:
             "📊 <b>Trạng thái cài đặt của bạn:</b>\n"
             + format_status_summary(prefs, self.settings.has_ai_provider()),
             parse_mode=ParseMode.HTML,
-            reply_markup=MAIN_REPLY_KEYBOARD,
+            reply_markup=self._main_reply_keyboard(),
         )
 
     async def cmd_dich(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -633,6 +741,21 @@ class MiloTranslatorBot:
                 query,
                 f"⚙️ <b>Đã chọn chế độ:</b> {_escape(TRANSLATION_MODES[prefs.mode])}",
                 reply_markup=build_mode_keyboard(prefs.mode),
+            )
+            return
+
+        if data.startswith("set_engine:"):
+            engine_code = data.split(":", 1)[1]
+            if engine_code not in BOT_ENGINES:
+                await query.answer("Bộ máy không hợp lệ.", show_alert=True)
+                return
+            prefs = self.state.update_prefs(user_id, bot_engine=engine_code)
+            await query.answer(f"Đã chuyển sang {BOT_ENGINES[prefs.bot_engine]}")
+            await self._safe_edit_query_message(
+                query,
+                "🤖 <b>Chọn bộ máy xử lý (Bot AI / Bot Basic):</b>\n"
+                f"• <b>Đang dùng:</b> {_escape(BOT_ENGINES[prefs.bot_engine])}",
+                reply_markup=build_engine_keyboard(prefs.bot_engine),
             )
             return
 
@@ -759,12 +882,17 @@ class MiloTranslatorBot:
 
             mode = str(msg_ctx.get("mode", "both"))
             show_notes = bool(msg_ctx.get("show_notes", True))
+            current_prefs = self.state.get_prefs(user_id)
+            translate_kwargs: dict[str, object] = {}
+            if current_prefs.bot_engine == "basic":
+                translate_kwargs["use_ai"] = False
             try:
                 result = await self.translator.translate(
                     str(msg_ctx["text"]),
                     str(msg_ctx["source_lang"]),
                     list(msg_ctx["target_langs"]),
                     mode,
+                    **translate_kwargs,
                 )
             except Exception as exc:
                 logger.warning("Failed to refresh translation message: %s", exc)
@@ -774,7 +902,6 @@ class MiloTranslatorBot:
             header_prefix = str(msg_ctx.get("header_prefix") or "")
             formatted = header_prefix + format_translation_message(result, mode, show_notes=show_notes)
             chunks = _split_html_chunks(formatted, max_len=3800)
-            current_prefs = self.state.get_prefs(user_id)
             reply_markup, _ = self._build_translation_markup(
                 result,
                 mode=mode,
@@ -811,8 +938,11 @@ class MiloTranslatorBot:
         source_lang = detect_language(clipped)
         target_langs = resolve_target_languages(source_lang, prefs.target_lang, prefs.target_langs)
 
+        inline_kwargs: dict[str, object] = {}
+        if prefs.bot_engine == "basic":
+            inline_kwargs["use_ai"] = False
         try:
-            result = await self.translator.translate(clipped, source_lang, target_langs, "both")
+            result = await self.translator.translate(clipped, source_lang, target_langs, "both", **inline_kwargs)
         except Exception as exc:
             logger.warning("Inline query translation error: %s", exc)
             await inline_query.answer([], cache_time=2)
@@ -883,6 +1013,48 @@ class MiloTranslatorBot:
             )
 
         await inline_query.answer(results, cache_time=10, is_personal=True)
+
+    async def handle_web_app_data(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Handle payloads sent from TeleWeb Mini App via Telegram.WebApp.sendData()."""
+        if not update.effective_user or not update.message:
+            return
+        web_app_data = getattr(update.message, "web_app_data", None)
+        raw = str(getattr(web_app_data, "data", "") or "").strip()
+        if not raw:
+            return
+
+        user_id = update.effective_user.id
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            await self._process_translation_request(update.message, user_id, raw)
+            return
+
+        if not isinstance(payload, dict):
+            await self._process_translation_request(update.message, user_id, str(payload))
+            return
+
+        action = str(payload.get("action") or "translate").strip().lower()
+        if action == "translate":
+            text = str(payload.get("text") or "").strip()
+            if text:
+                forced_mode = payload.get("mode") if payload.get("mode") in TRANSLATION_MODES else None
+                await self._process_translation_request(
+                    update.message,
+                    user_id,
+                    text,
+                    forced_mode=forced_mode,
+                )
+            return
+
+        if action == "status":
+            prefs = self.state.get_prefs(user_id)
+            await update.message.reply_text(
+                "📊 <b>Trạng thái từ TeleWeb Mini App:</b>\n"
+                + format_status_summary(prefs, self.settings.has_ai_provider()),
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._main_reply_keyboard(),
+            )
 
     def _should_handle_group_voice(
         self,
@@ -1181,8 +1353,18 @@ class MiloTranslatorBot:
             None if forced_target_option else prefs.target_langs,
         )
 
+        translate_kwargs: dict[str, object] = {}
+        if prefs.bot_engine == "basic":
+            translate_kwargs["use_ai"] = False
+
         try:
-            result = await self.translator.translate(text, source_lang, target_langs, effective_mode)
+            result = await self.translator.translate(
+                text,
+                source_lang,
+                target_langs,
+                effective_mode,
+                **translate_kwargs,
+            )
         except Exception as exc:
             logger.exception("Translation error: %s", exc)
             await self._deliver_final_chunks(

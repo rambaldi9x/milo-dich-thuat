@@ -925,3 +925,99 @@ async def test_bot_audio_lang_selection_callbacks_and_speak_command(tmp_path: Pa
         await bot.cmd_speak(upd_speak, ctx_speak)
     mock_speak_tts.assert_awaited_once_with("你好世界", "zh-CN", voice_gender="male", rate="slow")
     upd_speak.message.reply_audio.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_translator_use_ai_override_separates_ai_and_basic(tmp_path: Path):
+    service = TranslatorService(make_settings(tmp_path, gemini_api_key="AIzaFakeKey123"))
+
+    ai_payload = {
+        "corrected_source": "He went home.",
+        "source_grammar_note": "Sửa thì quá khứ.",
+        "targets": {
+            "vi": {"normal_text": "anh ấy về nhà", "text": "Anh ấy đã về nhà.", "pinyin": None, "note": "AI"}
+        },
+    }
+    with (
+        patch.object(service, "_google_translate", new=AsyncMock(return_value="anh ấy về nhà")) as mock_google,
+        patch.object(service, "_translate_with_ai", new=AsyncMock(return_value=ai_payload)) as mock_ai,
+        patch("src.translator._languagetool_fix_english", new=AsyncMock(return_value=("He goes home.", ["LT"]))) as mock_lt,
+    ):
+        res_ai = await service.translate("he go home", "en", ["vi"], "both", use_ai=True)
+        res_basic = await service.translate("he go home", "en", ["vi"], "both", use_ai=False)
+
+    assert res_ai.used_ai is True
+    assert res_ai.translations[0].grammar_text == "Anh ấy đã về nhà."
+    assert res_basic.used_ai is False
+    assert res_basic.corrected_source == "He goes home."
+    assert mock_ai.await_count == 1
+    assert mock_lt.await_count == 1
+    assert mock_google.await_count >= 2
+
+
+@pytest.mark.asyncio
+async def test_bot_miniapp_menu_button_cmd_app_engine_switch_and_webapp_data(tmp_path: Path):
+    settings = Settings(
+        telegram_bot_token="123456:TEST_TOKEN",
+        translation_provider="gemini",
+        gemini_api_key="AIzaFakeKey123",
+        gemini_model="gemini-3.1-flash-lite-preview",
+        openai_api_key="",
+        openai_base_url="https://api.openai.com/v1",
+        openai_model="gpt-4o-mini",
+        default_target_lang="auto",
+        default_mode="both",
+        default_auto_audio=False,
+        data_dir=tmp_path / "data",
+        telegram_webapp_url="https://milo-dich-thuat-bot.onrender.com",
+    )
+    bot = MiloTranslatorBot(settings)
+    fake_bot_api = SimpleNamespace(
+        id=999,
+        username="milo_bot",
+        set_my_commands=AsyncMock(),
+        set_chat_menu_button=AsyncMock(),
+    )
+    fake_app = SimpleNamespace(bot=fake_bot_api)
+    await bot.register_commands(fake_app)  # type: ignore[arg-type]
+    fake_bot_api.set_my_commands.assert_awaited_once()
+    fake_bot_api.set_chat_menu_button.assert_awaited_once()
+    menu_btn = fake_bot_api.set_chat_menu_button.call_args.kwargs["menu_button"]
+    assert menu_btn.web_app.url == "https://milo-dich-thuat-bot.onrender.com"
+
+    ctx = SimpleNamespace(args=[], bot=fake_bot_api)
+
+    # /app replies with inline WebApp button when HTTPS URL is configured
+    upd_app, _ = make_bot_update("/app", user_id=808)
+    await bot.cmd_app(upd_app, ctx)
+    upd_app.message.reply_text.assert_awaited_once()
+    app_markup = upd_app.message.reply_text.call_args.kwargs["reply_markup"]
+    assert app_markup.inline_keyboard[0][0].web_app.url == "https://milo-dich-thuat-bot.onrender.com"
+
+    # /engine basic switches user to Milo Basic and sends use_ai=False on translation
+    upd_eng, _ = make_bot_update("/engine basic", user_id=808)
+    await bot.cmd_engine(upd_eng, SimpleNamespace(args=["basic"], bot=fake_bot_api))
+    assert bot.state.get_prefs(808).bot_engine == "basic"
+
+    basic_res = TranslationResult(
+        source_lang="en",
+        original_text="hello",
+        translations=[TargetTranslation(target_lang="vi", normal_text="xin chào", grammar_text="Xin chào.")],
+        used_ai=False,
+    )
+    upd_txt, _ = make_bot_update("hello", user_id=808)
+    with patch.object(bot.translator, "translate", new=AsyncMock(return_value=basic_res)) as mock_tr:
+        await bot.handle_text(upd_txt, ctx)
+        mock_tr.assert_awaited_once_with("hello", "en", ["vi"], "both", use_ai=False)
+
+    # Callback set_engine:ai switches back to Milo AI
+    upd_cb_ai, _ = make_bot_update(callback_data="set_engine:ai", user_id=808)
+    await bot.handle_callback(upd_cb_ai, ctx)
+    assert bot.state.get_prefs(808).bot_engine == "ai"
+
+    # WebAppData handler processes Mini App payload
+    upd_wad, _ = make_bot_update("", user_id=808)
+    upd_wad.message.web_app_data = SimpleNamespace(data='{"action": "translate", "text": "hello", "mode": "normal"}')
+    with patch.object(bot.translator, "translate", new=AsyncMock(return_value=basic_res)) as mock_tr_wad:
+        await bot.handle_web_app_data(upd_wad, ctx)
+        mock_tr_wad.assert_awaited_once_with("hello", "en", ["vi"], "normal")

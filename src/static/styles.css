@@ -128,9 +128,40 @@ html, body {
   background: var(--bg-hover);
 }
 
+.header-icon-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.miniapp-chip {
+  font-size: 9px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--green);
+  color: #fff;
+  vertical-align: middle;
+}
+
+.miniapp-chip.hidden,
+.sidebar-backdrop.hidden {
+  display: none;
+}
+
+.sidebar-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.35);
+  z-index: 15;
+}
+
 .chat-list {
   padding: 8px;
   border-bottom: 1px solid var(--border-color);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .chat-item {
@@ -140,6 +171,11 @@ html, body {
   padding: 10px 12px;
   border-radius: 12px;
   cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.chat-item:hover {
+  background: var(--bg-hover);
 }
 
 .chat-item.active {
@@ -158,6 +194,11 @@ html, body {
 
 .avatar-bot {
   background: linear-gradient(135deg, #3390ec, #1d9bf0);
+  color: #fff;
+}
+
+.avatar-basic {
+  background: linear-gradient(135deg, #f59e0b, #ea580c);
   color: #fff;
 }
 
@@ -185,6 +226,10 @@ html, body {
   border-radius: 999px;
   background: var(--accent);
   color: #fff;
+}
+
+.chat-badge.badge-basic {
+  background: #ea580c;
 }
 
 .chat-preview {
@@ -466,6 +511,33 @@ input:checked + .slider:before {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+}
+
+.engine-switch {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-card);
+  gap: 2px;
+}
+
+.engine-switch-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.engine-switch-btn.active {
+  background: var(--accent);
+  color: #fff;
 }
 
 .pill-btn {
@@ -819,5 +891,16 @@ input:checked + .slider:before {
   }
   .msg-row {
     max-width: 95%;
+  }
+  .chat-header {
+    padding: 8px 10px;
+    gap: 8px;
+  }
+  .chat-header-actions {
+    gap: 5px;
+  }
+  #statusBtn, #clearChatBtn {
+    padding: 5px 8px;
+    font-size: 11.5px;
   }
 }

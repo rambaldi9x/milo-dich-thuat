@@ -15,6 +15,7 @@ from src.config import (
     AUDIO_LANG_ORDER,
     AUDIO_RATE_OPTIONS,
     AUDIO_VOICE_OPTIONS,
+    BOT_ENGINES,
     SUPPORTED_LANGUAGES,
     Settings,
     TARGET_OPTIONS,
@@ -34,6 +35,7 @@ class UserPreferences:
     audio_langs: list[str] = field(default_factory=lambda: list(AUDIO_LANG_ORDER))
     audio_voice: str = "female"
     audio_rate: str = "normal"
+    bot_engine: str = "ai"
 
     def validate(self) -> None:
         if self.target_lang not in TARGET_OPTIONS:
@@ -62,6 +64,8 @@ class UserPreferences:
             self.audio_voice = "female"
         if self.audio_rate not in AUDIO_RATE_OPTIONS:
             self.audio_rate = "normal"
+        if self.bot_engine not in BOT_ENGINES:
+            self.bot_engine = "ai"
 
 
 class UserStateStore:
@@ -125,6 +129,7 @@ class UserStateStore:
                                 audio_langs=audio_langs_list,
                                 audio_voice=str(data.get("audio_voice", self._settings.default_audio_voice)),
                                 audio_rate=str(data.get("audio_rate", self._settings.default_audio_rate)),
+                                bot_engine=str(data.get("bot_engine", self._settings.default_bot_engine)),
                             )
                             pref.validate()
                             self._prefs[str(uid)] = pref
@@ -193,6 +198,7 @@ class UserStateStore:
                 audio_langs=list(self._settings.default_audio_langs),
                 audio_voice=self._settings.default_audio_voice,
                 audio_rate=self._settings.default_audio_rate,
+                bot_engine=self._settings.default_bot_engine,
             )
             pref.validate()
             self._prefs[key] = pref
@@ -212,6 +218,7 @@ class UserStateStore:
         audio_langs: list[str] | None = None,
         audio_voice: str | None = None,
         audio_rate: str | None = None,
+        bot_engine: str | None = None,
     ) -> UserPreferences:
         pref = self.get_prefs(user_id)
         if target_lang is not None and target_lang in TARGET_OPTIONS:
@@ -251,6 +258,8 @@ class UserStateStore:
             pref.audio_voice = audio_voice
         if audio_rate is not None and audio_rate in AUDIO_RATE_OPTIONS:
             pref.audio_rate = audio_rate
+        if bot_engine is not None and bot_engine in BOT_ENGINES:
+            pref.bot_engine = bot_engine
         pref.validate()
         self._save()
         return pref

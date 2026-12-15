@@ -4,7 +4,7 @@ Chatbot **TeleWeb** (giao diện web phong cách Telegram Web) và **Telegram Bo
 
 ## ✨ Tính năng
 
-1. **💬 Giao diện TeleWeb trực quan**: Chạy ngay trên trình duyệt tại `http://127.0.0.1:8765` (không cần Telegram token vẫn dùng đầy đủ mọi tính năng, hỗ trợ Sáng/Tối, nút bấm nhanh và phát âm thanh ngay trong khung chat).
+1. **💬 Giao diện TeleWeb & Telegram Mini App**: Chạy ngay trên trình duyệt tại `http://127.0.0.1:8765` hoặc nhúng làm **Telegram Mini App** ngay bên trong `web.telegram.org` (nút **🌐 TeleWeb** cạnh ô chat, lệnh `/app`, đồng bộ cấu hình 1:1 qua `initData` HMAC-SHA256 và nút **📨 Gửi vào Telegram**). Hỗ trợ chuyển đổi **🤖 Milo AI / ⚡ Milo Basic** ngay ở sidebar & header, giao diện Sáng/Tối và câu mẫu nhanh.
 2. **⚡ Dịch thông thường**: Dịch nhanh, sát nghĩa gốc.
 3. **✨ Dịch chuẩn ngữ pháp**: Tự động kiểm tra & sửa lỗi ngữ pháp câu gốc (kèm gạch bỏ lỗi sai `<s>` và khung `code` chạm để sao chép), dịch lại tự nhiên và chuẩn ngữ pháp, kèm Pinyin (cho Tiếng Trung) và ghi chú ngữ pháp bằng Tiếng Việt.
 4. **🔊 Chọn linh hoạt ngôn ngữ dịch & phát âm theo yêu cầu**: Bật/tắt linh hoạt từng ngôn ngữ (**Việt / Anh / Trung**) kèm nút **🌐 Tự động** cho cả phần **Dịch** (`/lang`) và **Phát âm** (`/audio`). Mặc định **không tự gửi file MP3** sau mỗi tin nhắn dịch để giữ khung chat gọn gàng — chỉ phát âm khi bạn bấm nút **🔊**, gõ `/speak [vi|en|zh] <câu>`, hoặc chủ động bật lại tự động phát; hỗ trợ giọng Nữ/Nam, tốc độ Chậm/Chuẩn/Nhanh và nhận **tin nhắn thoại (Voice)**.
@@ -31,6 +31,7 @@ D:\BOT_CHAT_DICH_THUAT
 │   ├── language.py       # Nhận diện Việt / Anh / Trung & định tuyến ngôn ngữ đích
 │   ├── state.py          # Lưu tùy chọn người dùng & cache audio nút bấm
 │   ├── translator.py     # Dịch thông thường + sửa chuẩn ngữ pháp (Gemini/OpenAI + Fallback miễn phí)
+│   ├── telegram_webapp.py # Xác thực HMAC-SHA256 Telegram Mini App initData
 │   ├── tts.py            # Tạo âm thanh phát âm (edge-tts + gTTS)
 │   ├── web.py            # Máy chủ TeleWeb (REST API + phục vụ giao diện web)
 │   ├── static/           # Giao diện TeleWeb (HTML/CSS/JS)
@@ -82,11 +83,13 @@ Dự án đã cấu hình sẵn để chạy ổn định trên Cloud (không c�
 ## 💬 Các lệnh hỗ trợ (trong TeleWeb & Telegram)
 
 - `/start` — Bắt đầu & hiển thị chào mừng
+- `/app` — Mở giao diện TeleWeb Mini App ngay trong Telegram (`web.telegram.org`)
 - `/dich [vi|en|zh] <câu>` — Dịch nhanh câu hoặc Reply vào tin nhắn cần dịch (hỗ trợ cả trong nhóm)
 - `/fix <câu>` — Sửa lỗi ngữ pháp & dịch chuẩn (hoặc Reply rồi gõ `/fix`)
 - `/speak [vi|en|zh] <câu>` — Phát âm trực tiếp văn bản theo ngôn ngữ chọn (hoặc Reply rồi gõ `/speak`)
 - `/lang [auto|all|vi,en|...]` — Bật/tắt linh hoạt từng ngôn ngữ đích (Việt / Anh / Trung) hoặc chọn Tự động
 - `/mode` — Chọn chế độ (`Dịch thông thường`, `Dịch chuẩn ngữ pháp`, `Cả hai chế độ`)
+- `/engine [ai|basic]` — Chuyển đổi giữa **🤖 Milo AI** (Gemini/OpenAI) và **⚡ Milo Basic** (Google + LanguageTool EN miễn phí)
 - `/audio [auto|all|vi,zh|male|slow|on|off]` — Chọn ngôn ngữ phát âm, giọng đọc (Nữ/Nam), tốc độ & bật/tắt tự động gửi MP3 (mặc định tắt)
 - `/status` — Xem cấu hình hiện tại
 - `/help` — Hướng dẫn sử dụng

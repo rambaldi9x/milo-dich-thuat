@@ -56,6 +56,11 @@ TRANSLATION_MODES: dict[str, str] = {
     "both": "🔄 Cả hai chế độ",
 }
 
+BOT_ENGINES: dict[str, str] = {
+    "ai": "🤖 Milo AI (Chuẩn ngữ pháp)",
+    "basic": "⚡ Milo Basic (Nhanh miễn phí)",
+}
+
 LANG_ORDER: tuple[str, ...] = ("vi", "en", "zh-CN")
 AUDIO_LANG_ORDER: tuple[str, ...] = LANG_ORDER
 AUDIO_LANG_MODES: tuple[str, ...] = ("auto", "custom")
@@ -133,12 +138,14 @@ class Settings:
     default_audio_lang_mode: str = "auto"
     default_audio_voice: str = "female"
     default_audio_rate: str = "normal"
+    default_bot_engine: str = "ai"
     web_host: str = "127.0.0.1"
     web_port: int = 8765
     telegram_mode: str = "auto"
     telegram_webhook_url: str = ""
     telegram_webhook_path: str = "/telegram/webhook"
     telegram_webhook_secret: str = ""
+    telegram_webapp_url: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -163,6 +170,9 @@ class Settings:
         default_audio_rate = os.getenv("DEFAULT_AUDIO_RATE", "normal").strip().lower()
         if default_audio_rate not in AUDIO_RATE_OPTIONS:
             default_audio_rate = "normal"
+        default_bot_engine = os.getenv("DEFAULT_BOT_ENGINE", "ai").strip().lower()
+        if default_bot_engine not in BOT_ENGINES:
+            default_bot_engine = "ai"
 
         explicit_host = os.getenv("WEB_HOST", "").strip()
         if explicit_host:
@@ -189,6 +199,13 @@ class Settings:
         if not webhook_path.startswith("/"):
             webhook_path = f"/{webhook_path}"
 
+        webhook_url = _resolve_webhook_url()
+        webapp_url = (
+            os.getenv("TELEGRAM_WEBAPP_URL", "").strip()
+            or os.getenv("WEB_APP_URL", "").strip()
+            or webhook_url
+        ).rstrip("/")
+
         return cls(
             telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
             translation_provider=os.getenv("TRANSLATION_PROVIDER", "gemini").strip().lower(),
@@ -205,12 +222,14 @@ class Settings:
             default_audio_lang_mode=default_audio_lang_mode,
             default_audio_voice=default_audio_voice,
             default_audio_rate=default_audio_rate,
+            default_bot_engine=default_bot_engine,
             web_host=web_host,
             web_port=web_port,
             telegram_mode=telegram_mode,
-            telegram_webhook_url=_resolve_webhook_url(),
+            telegram_webhook_url=webhook_url,
             telegram_webhook_path=webhook_path,
             telegram_webhook_secret=os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip(),
+            telegram_webapp_url=webapp_url,
         )
 
     def has_real_telegram_token(self) -> bool:
@@ -240,6 +259,12 @@ class Settings:
         if not self.telegram_webhook_url:
             return ""
         return f"{self.telegram_webhook_url.rstrip('/')}{self.telegram_webhook_path}"
+
+    def effective_web_app_url(self) -> str:
+        candidate = (self.telegram_webapp_url or self.telegram_webhook_url or "").strip().rstrip("/")
+        if candidate.startswith("https://"):
+            return candidate
+        return ""
 
     def has_ai_provider(self) -> bool:
         has_gemini = self.has_real_gemini_key()

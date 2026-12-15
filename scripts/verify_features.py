@@ -165,10 +165,14 @@ async def run_verification() -> int:
                     "audio_langs": ["en"],
                     "audio_voice": "male",
                     "audio_rate": "slow",
+                    "bot_engine": "basic",
                 },
             )
             r_chat = await client.post("/api/chat", json={"message": "Xin chào bạn", "session_id": "verify"})
             chat_data = await r_chat.json() if r_chat.status == 200 else {}
+            basic_engine_ok = chat_data.get("bot_engine") == "basic" and chat_data.get("used_ai") is False
+            idx_html = await r_idx.text() if r_idx.status == 200 else ""
+            miniapp_ui_ok = "telegram-web-app.js" in idx_html and "botChatList" in idx_html
             translations = chat_data.get("translations") or []
             audio_ok = False
             no_auto_mp3_chat = len(chat_data.get("auto_audio_urls") or []) == 0
@@ -191,7 +195,8 @@ async def run_verification() -> int:
                 f"\n[TeleWeb] index={r_idx.status}, health={r_health.status}, prefs={r_prefs.status}, "
                 f"chat={r_chat.status}, no_auto_mp3={'OK' if (no_auto_mp3_default and no_auto_mp3_chat) else 'THẤT BẠI'}, "
                 f"audio_filter={'OK' if audio_filter_ok else 'THẤT BẠI'}, "
-                f"audio_mp3={'OK' if audio_ok else 'THẤT BẠI'}, speak={'OK' if speak_ok else 'THẤT BẠI'}"
+                f"audio_mp3={'OK' if audio_ok else 'THẤT BẠI'}, speak={'OK' if speak_ok else 'THẤT BẠI'}, "
+                f"bot_basic={'OK' if basic_engine_ok else 'THẤT BẠI'}, miniapp_ui={'OK' if miniapp_ui_ok else 'THẤT BẠI'}"
             )
             if (
                 r_idx.status != 200
@@ -203,6 +208,8 @@ async def run_verification() -> int:
                 or not audio_filter_ok
                 or not audio_ok
                 or not speak_ok
+                or not basic_engine_ok
+                or not miniapp_ui_ok
             ):
                 failures.append("Kiểm tra endpoint TeleWeb thất bại")
     finally:

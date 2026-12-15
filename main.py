@@ -83,6 +83,8 @@ async def _run_async(
                 bot_transport_mode=bot_transport_mode,
             )
             aio_app = teleweb.build_aiohttp_app()
+            if tg_app is not None:
+                teleweb.attach_telegram_app(tg_app)
             if use_webhook and tg_app is not None:
                 teleweb.attach_telegram_webhook(
                     aio_app,

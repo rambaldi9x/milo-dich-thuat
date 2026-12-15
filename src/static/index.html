@@ -3,35 +3,52 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Milo Dịch Thuật — TeleWeb Chatbot</title>
+  <title>Milo Dịch Thuật — TeleWeb &amp; Mini App</title>
   <link rel="stylesheet" href="/static/styles.css">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
 </head>
 <body>
   <div class="teleweb-shell">
+    <div class="sidebar-backdrop hidden" id="sidebarBackdrop"></div>
     <!-- Left Sidebar (Telegram Web style) -->
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-header">
         <div class="brand-row">
           <div class="brand-badge">M</div>
           <div>
-            <div class="brand-title">TeleWeb</div>
-            <div class="brand-subtitle">Milo Dịch Thuật</div>
+            <div class="brand-title">TeleWeb <span class="miniapp-chip hidden" id="miniAppChip">MINI APP</span></div>
+            <div class="brand-subtitle" id="brandSubtitle">Milo Dịch Thuật</div>
           </div>
         </div>
-        <button class="icon-btn" id="themeToggleBtn" title="Đổi giao diện Sáng/Tối" aria-label="Đổi giao diện">
-          🌙
-        </button>
+        <div class="header-icon-group">
+          <button class="icon-btn" id="themeToggleBtn" title="Đổi giao diện Sáng/Tối" aria-label="Đổi giao diện">
+            🌙
+          </button>
+          <button class="icon-btn mobile-only" id="sidebarCloseBtn" title="Đóng cài đặt" aria-label="Đóng">
+            ✕
+          </button>
+        </div>
       </div>
 
-      <div class="chat-list">
-        <div class="chat-item active">
+      <div class="chat-list" id="botChatList">
+        <div class="chat-item active" data-bot-engine="ai" role="button" tabindex="0">
           <div class="avatar avatar-bot">🤖</div>
           <div class="chat-meta">
             <div class="chat-top">
-              <span class="chat-name">Milo Dịch Thuật</span>
-              <span class="chat-badge">BOT</span>
+              <span class="chat-name">Milo AI</span>
+              <span class="chat-badge">AI</span>
             </div>
-            <div class="chat-preview" id="sidebarPreview">Việt ↔ Anh ↔ Trung • Có âm thanh</div>
+            <div class="chat-preview" id="sidebarPreviewAi">Chuẩn ngữ pháp • Giải thích chi tiết</div>
+          </div>
+        </div>
+        <div class="chat-item" data-bot-engine="basic" role="button" tabindex="0">
+          <div class="avatar avatar-basic">⚡</div>
+          <div class="chat-meta">
+            <div class="chat-top">
+              <span class="chat-name">Milo Basic</span>
+              <span class="chat-badge badge-basic">BASIC</span>
+            </div>
+            <div class="chat-preview" id="sidebarPreviewBasic">Nhanh • Miễn phí (Google + LT)</div>
           </div>
         </div>
       </div>
@@ -126,16 +143,20 @@
       <header class="chat-header">
         <div class="chat-header-left">
           <button class="icon-btn mobile-only" id="sidebarToggleBtn" aria-label="Mở cài đặt">☰</button>
-          <div class="avatar avatar-bot">🤖</div>
+          <div class="avatar avatar-bot" id="headerAvatar">🤖</div>
           <div>
             <div class="header-title">
-              Milo Dịch Thuật
+              <span id="headerTitle">Milo AI</span>
               <span class="verified-badge" title="Bot Dịch Thuật">✓</span>
             </div>
             <div class="header-status" id="headerStatus">bot • Tiếng Việt • Tiếng Anh • Tiếng Trung</div>
           </div>
         </div>
         <div class="chat-header-actions">
+          <div class="engine-switch" id="headerEngineSwitch" role="group" aria-label="Chọn Bot AI / Bot Basic">
+            <button type="button" class="engine-switch-btn active" data-bot-engine="ai">🤖 AI</button>
+            <button type="button" class="engine-switch-btn" data-bot-engine="basic">⚡ Basic</button>
+          </div>
           <button class="pill-btn" id="statusBtn" title="Xem trạng thái">/status</button>
           <button class="pill-btn" id="clearChatBtn" title="Xóa lịch sử chat trên màn hình">🗑️ Xóa chat</button>
         </div>

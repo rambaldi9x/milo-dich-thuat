@@ -1,14 +1,39 @@
 """Tests for the TeleWeb HTTP server, API endpoints, and audio caching."""
 
 from pathlib import Path
+import hashlib
+import hmac
+import json
+import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from urllib.parse import urlencode
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from src.config import Settings
+from src.telegram_webapp import verify_telegram_init_data
 from src.translator import TargetTranslation, TranslationResult
 from src.web import TeleWebApp
+
+
+def build_signed_init_data(
+    bot_token: str,
+    user_payload: dict,
+    *,
+    auth_date: int | None = None,
+) -> str:
+    ts = int(time.time()) if auth_date is None else int(auth_date)
+    pairs = [
+        ("auth_date", str(ts)),
+        ("query_id", "AAHdF6IQAAAAAN0XohDhrOrc"),
+        ("user", json.dumps(user_payload, separators=(",", ":"), ensure_ascii=False)),
+    ]
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs))
+    secret = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+    signature = hmac.new(secret, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+    return urlencode(pairs + [("hash", signature)])
 
 
 def make_web_settings(tmp_path: Path) -> Settings:
@@ -42,6 +67,9 @@ async def test_teleweb_index_health_and_prefs(tmp_path: Path):
         assert "TeleWeb" in html_body
         assert "targetLangPills" in html_body
         assert "audioAutoLangBtn" in html_body
+        assert "telegram-web-app.js" in html_body
+        assert "botChatList" in html_body
+        assert "headerEngineSwitch" in html_body
 
         resp_health = await client.get("/api/health")
         assert resp_health.status == 200
@@ -58,6 +86,7 @@ async def test_teleweb_index_health_and_prefs(tmp_path: Path):
         assert status_data["prefs"]["audio_langs"] == ["vi", "en", "zh-CN"]
         assert status_data["prefs"]["audio_voice"] == "female"
         assert status_data["prefs"]["audio_rate"] == "normal"
+        assert status_data["prefs"]["bot_engine"] == "ai"
 
         resp_prefs = await client.post(
             "/api/prefs",
@@ -84,7 +113,15 @@ async def test_teleweb_index_health_and_prefs(tmp_path: Path):
             "audio_langs": ["en", "zh-CN"],
             "audio_voice": "male",
             "audio_rate": "slow",
+            "bot_engine": "ai",
         }
+
+        resp_engine = await client.post("/api/prefs", json={"session_id": "abc123", "bot_engine": "basic"})
+        assert resp_engine.status == 200
+        assert (await resp_engine.json())["prefs"]["bot_engine"] == "basic"
+
+        resp_bad_engine = await client.post("/api/prefs", json={"bot_engine": "turbo"})
+        assert resp_bad_engine.status == 400
 
         resp_bad = await client.post("/api/prefs", json={"target_lang": "invalid"})
         assert resp_bad.status == 400
@@ -337,3 +374,120 @@ async def test_teleweb_audio_lang_selection_speak_and_tts_variants(tmp_path: Pat
             assert r_direct.status == 200
             assert await r_direct.read() == b"ID3_DIRECT"
             mock_direct.assert_awaited_once_with("Good morning", "en", voice_gender="male", rate="fast")
+
+
+def test_verify_telegram_init_data_validation():
+    bot_token = "123456:MINIAPP_TEST_TOKEN"
+    init_data = build_signed_init_data(
+        bot_token,
+        {"id": 987654, "first_name": "Milo", "username": "milo_user"},
+    )
+    user = verify_telegram_init_data(init_data, bot_token)
+    assert user is not None
+    assert user.id == 987654
+    assert user.username == "milo_user"
+    assert user.display_name == "Milo"
+
+    # Tampered signature fails
+    assert verify_telegram_init_data(init_data + "tamper", bot_token) is None
+    # Wrong bot token fails
+    assert verify_telegram_init_data(init_data, "999999:OTHER_TOKEN") is None
+    # Expired auth_date fails
+    expired_data = build_signed_init_data(
+        bot_token,
+        {"id": 987654, "first_name": "Milo"},
+        auth_date=int(time.time()) - 86400 * 10,
+    )
+    assert verify_telegram_init_data(expired_data, bot_token, max_age_seconds=86400) is None
+
+
+@pytest.mark.asyncio
+async def test_miniapp_auth_sync_bot_engine_switch_and_send_to_chat(tmp_path: Path):
+    bot_token = "123456:MINIAPP_TEST_TOKEN"
+    settings = Settings(
+        telegram_bot_token=bot_token,
+        translation_provider="gemini",
+        gemini_api_key="AIzaFakeKey123",
+        gemini_model="gemini-3.1-flash-lite-preview",
+        openai_api_key="",
+        openai_base_url="https://api.openai.com/v1",
+        openai_model="gpt-4o-mini",
+        default_target_lang="auto",
+        default_mode="both",
+        default_auto_audio=False,
+        data_dir=tmp_path / "data",
+        telegram_webapp_url="https://milo-dich-thuat-bot.onrender.com",
+    )
+    teleweb = TeleWebApp(settings)
+    fake_bot = SimpleNamespace(send_message=AsyncMock())
+    teleweb.attach_telegram_app(SimpleNamespace(bot=fake_bot))  # type: ignore[arg-type]
+    app = teleweb.build_aiohttp_app()
+
+    init_data = build_signed_init_data(
+        bot_token,
+        {"id": 778899, "first_name": "An", "username": "an_tester"},
+    )
+
+    fake_basic_res = TranslationResult(
+        source_lang="en",
+        original_text="hello",
+        translations=[TargetTranslation(target_lang="vi", normal_text="xin chào", grammar_text="Xin chào.")],
+        used_ai=False,
+    )
+
+    async with TestClient(TestServer(app)) as client:
+        # Mini App status binds session to Telegram user ID 778899
+        r_status = await client.get("/api/status", headers={"X-Telegram-Init-Data": init_data})
+        assert r_status.status == 200
+        d_status = await r_status.json()
+        assert d_status["telegram_user"]["id"] == 778899
+        assert d_status["web_app_url"] == "https://milo-dich-thuat-bot.onrender.com"
+        assert d_status["bot_engines"]["basic"]
+
+        # Switch engine via Mini App prefs -> reflected directly in Telegram user state
+        r_prefs = await client.post(
+            "/api/prefs",
+            headers={"X-Telegram-Init-Data": init_data},
+            json={"bot_engine": "basic"},
+        )
+        assert r_prefs.status == 200
+        assert teleweb.state.get_prefs(778899).bot_engine == "basic"
+
+        # Chat in Basic engine mode passes use_ai=False
+        with patch.object(teleweb.translator, "translate", new=AsyncMock(return_value=fake_basic_res)) as mock_tr:
+            r_chat = await client.post(
+                "/api/chat",
+                headers={"X-Telegram-Init-Data": init_data},
+                json={"message": "hello"},
+            )
+            assert r_chat.status == 200
+            d_chat = await r_chat.json()
+            assert d_chat["bot_engine"] == "basic"
+            mock_tr.assert_awaited_once_with("hello", "en", ["vi"], "both", use_ai=False)
+
+        # /engine ai command switches back to AI
+        r_eng_cmd = await client.post(
+            "/api/chat",
+            headers={"X-Telegram-Init-Data": init_data},
+            json={"message": "/engine ai"},
+        )
+        assert r_eng_cmd.status == 200
+        assert (await r_eng_cmd.json())["prefs"]["bot_engine"] == "ai"
+
+        # Mini App send-to-chat requires valid initData
+        r_unauth = await client.post("/api/miniapp/send-to-chat", json={"text": "hello"})
+        assert r_unauth.status == 401
+
+        r_send = await client.post(
+            "/api/miniapp/send-to-chat",
+            headers={"X-Telegram-Init-Data": init_data},
+            json={
+                "original_text": "hello",
+                "source_lang": "en",
+                "translations": [{"target_lang": "vi", "grammar_text": "Xin chào."}],
+            },
+        )
+        assert r_send.status == 200
+        fake_bot.send_message.assert_awaited_once()
+        assert fake_bot.send_message.call_args.kwargs["chat_id"] == 778899
+        assert "Xin chào." in fake_bot.send_message.call_args.kwargs["text"]

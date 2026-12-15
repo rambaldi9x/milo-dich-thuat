@@ -12,8 +12,8 @@ Tài liệu này mô tả chiến lược kiểm thử **4 tầng** cho **Milo D
 | **Cấu hình & Trạng thái** (`src/config.py`, `src/state.py`) | Mặc định `DEFAULT_AUTO_AUDIO=false`, `DEFAULT_AUDIO_LANG_MODE=auto`, lưu `target_langs` & `audio_lang_mode` nguyên tử (atomic write), toggle linh hoạt kèm nút Tự động | Reload `UserStateStore` giữ nguyên tùy chọn & di cư đúng dữ liệu cũ |
 | **Lõi dịch & AI/Fallback** (`src/translator.py`) | Chế độ `normal` / `grammar` / `both`, fallback miễn phí (GTX → clients5 → Bing → MyMemory → LanguageTool EN), fallback AI (Gemini ↔ OpenAI), LRU cache, STT Voice | Không lỗi ngoại lệ khi mạng/key lỗi, cache hit chính xác giữa `both`/`normal`/`grammar` |
 | **Âm thanh TTS** (`src/tts.py`) | Tạo MP3 trong RAM (`edge-tts` + `gTTS`) chỉ khi bấm `🔊` hoặc `/speak` (trừ khi bật `auto_audio`), lọc nút `🔊` theo `audio_lang_mode` (`auto` vs `custom`) & `audio_langs` | Đầu ra MP3 hợp lệ, không tự gửi MP3 mặc định, lọc đúng nút & auto-audio |
-| **Telegram Bot** (`src/bot.py`) | `/lang` & `/audio` dạng toggle từng ngôn ngữ + nút `🌐 Tự động`, `/speak [lang]`, `/dich`, `/fix`, ẩn nút `🔊` của ngôn ngữ bị tắt, không tự gửi MP3 sau dịch | Toàn bộ handler, callback, reply, inline và audio filtering hoạt động đúng |
-| **TeleWeb & Cloud Webhook** (`src/web.py`, `src/static/*`) | `/api/prefs` (`target_langs`, `audio_lang_mode`, `audio_langs`, `auto_audio`), `/api/chat` không tự phát MP3 mặc định, nút toggle 2 chiều ở sidebar TeleWeb, `/telegram/webhook` | HTTP status code chuẩn (`200`, `400`, `403`, `404`), UI đồng bộ trạng thái & phát âm theo yêu cầu |
+| **Telegram Bot** (`src/bot.py`) | `/lang` & `/audio` dạng toggle từng ngôn ngữ + nút `🌐 Tự động`, `/engine [ai\|basic]`, `/app` & `MenuButtonWebApp`, `/speak [lang]`, `/dich`, `/fix`, ẩn nút `🔊` của ngôn ngữ bị tắt | Toàn bộ handler, callback, WebAppData, reply, inline và audio filtering hoạt động đúng |
+| **TeleWeb & Mini App** (`src/web.py`, `src/telegram_webapp.py`, `src/static/*`) | Xác thực `initData` HMAC-SHA256 đồng bộ `user_id`, chuyển đổi `Milo AI / Milo Basic` ở sidebar & header, `/api/miniapp/send-to-chat`, `/api/prefs`, `/telegram/webhook` | HTTP status code chuẩn (`200`, `400`, `401`, `403`, `404`), UI đồng bộ trạng thái & Dark/Light mode |
 
 ---
 
@@ -51,8 +51,9 @@ Tài liệu này mô tả chiến lược kiểm thử **4 tầng** cho **Milo D
   4. `TC-BOT-04`: Nút `🔊` dưới tin nhắn dịch được lọc theo `audio_lang_mode`/`audio_langs` (khi chọn chỉ `en`, nút `🔊 zh-CN` bị ẩn); khi bật `auto_audio=True` chỉ tự gửi các ngôn ngữ thuộc `audio_langs`.
   5. `TC-BOT-05`: `build_application()` đăng ký đủ command handlers (`/speak`, `/audio`, `/dich`, `/fix`, ...) và `error_handler`.
   6. `TC-WEB-01`: `/api/status`, `/api/prefs` kiểm tra hợp lệ `target_langs`, `audio_lang_mode`, `audio_langs`, `audio_voice`, `audio_rate` (từ chối rỗng/sai với HTTP `400`).
-  7. `TC-WEB-02`: `/api/chat` mặc định trả `auto_audio_urls: []` (không tự phát MP3), lọc `audio_url` trên từng bản dịch theo `audio_langs`, hỗ trợ `/lang vi,en`, `/speak`, `/audio auto`, `/dich`, `/fix`, `/notes`.
+  7. `TC-WEB-02`: `/api/chat` mặc định trả `auto_audio_urls: []` (không tự phát MP3), lọc `audio_url` trên từng bản dịch theo `audio_langs`, hỗ trợ `/lang vi,en`, `/engine`, `/speak`, `/audio auto`, `/dich`, `/fix`, `/notes`.
   8. `TC-WEB-03`: `/api/tts` nhận `voice` & `rate`; `/telegram/webhook` trả `403` khi sai secret, `400` khi JSON lỗi, `200` khi hợp lệ.
+  9. `TC-MINIAPP-01`: `verify_telegram_init_data` xác thực chữ ký HMAC-SHA256 hợp lệ, từ chối chữ ký giả/hết hạn; `X-Telegram-Init-Data` đồng bộ thẳng vào `prefs` của `tg_user.id`; `/api/miniapp/send-to-chat` gửi bản dịch vào chat Telegram (`401` nếu không có `initData` hợp lệ); `/app` & `MenuButtonWebApp` mở Mini App HTTPS.
 
 ### Tầng 3 — Live Smoke Tests (`scripts/verify_features.py` & `test_features.bat`)
 - **Lệnh chạy**: `.\test_features.bat --no-pause`

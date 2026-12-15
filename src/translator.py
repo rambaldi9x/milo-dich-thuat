@@ -128,8 +128,9 @@ class TranslatorService:
             used_ai=False if mode_filter == "normal" else result.used_ai,
         )
 
-    def _cache_scope(self) -> str:
-        if not self._settings.has_ai_provider():
+    def _cache_scope(self, ai_enabled: bool | None = None) -> str:
+        active_ai = self._settings.has_ai_provider() if ai_enabled is None else ai_enabled
+        if not active_ai:
             return "free"
         return f"{self._settings.translation_provider}:{self._settings.gemini_model}:{self._settings.openai_model}"
 
@@ -139,8 +140,10 @@ class TranslatorService:
         source_lang: str,
         target_langs: list[str],
         mode: str,
+        *,
+        ai_enabled: bool | None = None,
     ) -> TranslationResult | None:
-        scope = self._cache_scope()
+        scope = self._cache_scope(ai_enabled)
         targets_key = tuple(target_langs)
         exact_key = (text, source_lang, targets_key, mode, scope)
         if exact_key in self._result_cache:
@@ -161,10 +164,12 @@ class TranslatorService:
         target_langs: list[str],
         mode: str,
         result: TranslationResult,
+        *,
+        ai_enabled: bool | None = None,
     ) -> None:
         if not result.translations:
             return
-        key = (text, source_lang, tuple(target_langs), mode, self._cache_scope())
+        key = (text, source_lang, tuple(target_langs), mode, self._cache_scope(ai_enabled))
         self._result_cache[key] = self._clone_result(result)
         self._result_cache.move_to_end(key)
         while len(self._result_cache) > self._max_cache:
@@ -178,6 +183,7 @@ class TranslatorService:
         mode: str,
         *,
         bypass_cache: bool = False,
+        use_ai: bool | None = None,
     ) -> TranslationResult:
         cleaned = text.strip()
         if not cleaned or not target_langs:
@@ -185,8 +191,20 @@ class TranslatorService:
         if len(cleaned) > 4000:
             cleaned = cleaned[:4000].rstrip()
 
+        ai_enabled = (
+            self._settings.has_ai_provider()
+            if use_ai is None
+            else (bool(use_ai) and self._settings.has_ai_provider())
+        )
+
         if not bypass_cache:
-            cached = self._get_cached_result(cleaned, source_lang, target_langs, mode)
+            cached = self._get_cached_result(
+                cleaned,
+                source_lang,
+                target_langs,
+                mode,
+                ai_enabled=ai_enabled,
+            )
             if cached is not None:
                 return cached
 
@@ -199,7 +217,7 @@ class TranslatorService:
         normal_map: dict[str, str] = {}
         grammar_data: dict | None = None
 
-        if mode == "both" and self._settings.has_ai_provider():
+        if mode == "both" and ai_enabled:
             normal_res, grammar_res = await asyncio.gather(
                 self._translate_normal_batch(cleaned, source_lang, target_langs, allow_ai_fallback=False),
                 self._translate_with_ai(cleaned, source_lang, target_langs),
@@ -214,10 +232,15 @@ class TranslatorService:
             result.source_grammar_note = grammar_data.get("source_grammar_note")
         else:
             if mode in {"normal", "both"}:
-                normal_map = await self._translate_normal_batch(cleaned, source_lang, target_langs)
+                normal_map = await self._translate_normal_batch(
+                    cleaned,
+                    source_lang,
+                    target_langs,
+                    allow_ai_fallback=ai_enabled,
+                )
 
             if mode in {"grammar", "both"}:
-                if self._settings.has_ai_provider():
+                if ai_enabled:
                     grammar_data = await self._translate_with_ai(cleaned, source_lang, target_langs)
                     if grammar_data is not None:
                         result.used_ai = True
@@ -241,7 +264,12 @@ class TranslatorService:
 
             # If normal mode failed or wasn't run in 'both', keep clean data
             if mode == "normal" and not normal_txt:
-                normal_txt = await self._google_translate(cleaned, source_lang, lang)
+                normal_txt = await self._google_translate(
+                    cleaned,
+                    source_lang,
+                    lang,
+                    allow_ai_fallback=ai_enabled,
+                )
 
             result.translations.append(
                 TargetTranslation(
@@ -253,7 +281,14 @@ class TranslatorService:
                 )
             )
 
-        self._store_cached_result(cleaned, source_lang, target_langs, mode, result)
+        self._store_cached_result(
+            cleaned,
+            source_lang,
+            target_langs,
+            mode,
+            result,
+            ai_enabled=ai_enabled,
+        )
         return result
 
     async def _translate_normal_batch(
