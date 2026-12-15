@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import re
 import time
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
 
 import httpx
 from deep_translator import GoogleTranslator
 
 from src.config import SUPPORTED_LANGUAGES, Settings
+from src.language import detect_language
 
 logger = logging.getLogger(__name__)
 
@@ -49,10 +52,123 @@ class TranslatorService:
         )
     }
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, max_cache: int = 256) -> None:
         self._settings = settings
         self._bing_creds: tuple[str, str, str, float] | None = None
         self._bing_lock = asyncio.Lock()
+        self._max_cache = max_cache
+        self._result_cache: OrderedDict[tuple, TranslationResult] = OrderedDict()
+        self._api_client_entry: tuple[httpx.AsyncClient, asyncio.AbstractEventLoop] | None = None
+        self._browser_client_entry: tuple[httpx.AsyncClient, asyncio.AbstractEventLoop] | None = None
+
+    async def _get_client(self, *, browser: bool = False) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        entry = self._browser_client_entry if browser else self._api_client_entry
+        if entry is not None:
+            client, client_loop = entry
+            if client_loop is loop and not client.is_closed:
+                return client
+
+        client = httpx.AsyncClient(
+            timeout=12.0,
+            headers=self._BROWSER_HEADERS if browser else None,
+            follow_redirects=browser,
+        )
+        if browser:
+            self._browser_client_entry = (client, loop)
+        else:
+            self._api_client_entry = (client, loop)
+        return client
+
+    async def aclose(self) -> None:
+        """Close pooled HTTP clients if open on the current event loop."""
+        for attr in ("_api_client_entry", "_browser_client_entry"):
+            entry = getattr(self, attr, None)
+            if entry is not None:
+                client, client_loop = entry
+                try:
+                    if not client.is_closed and client_loop is asyncio.get_running_loop():
+                        await client.aclose()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
+    @staticmethod
+    def _clone_result(result: TranslationResult, *, mode_filter: str | None = None) -> TranslationResult:
+        cloned_items: list[TargetTranslation] = []
+        for item in result.translations:
+            if mode_filter == "normal":
+                cloned_items.append(
+                    TargetTranslation(
+                        target_lang=item.target_lang,
+                        normal_text=item.normal_text or item.grammar_text,
+                        grammar_text=None,
+                        pinyin=None,
+                        grammar_note=None,
+                    )
+                )
+            elif mode_filter == "grammar":
+                cloned_items.append(
+                    TargetTranslation(
+                        target_lang=item.target_lang,
+                        normal_text=None,
+                        grammar_text=item.grammar_text or item.normal_text,
+                        pinyin=item.pinyin,
+                        grammar_note=item.grammar_note,
+                    )
+                )
+            else:
+                cloned_items.append(replace(item))
+        return TranslationResult(
+            source_lang=result.source_lang,
+            original_text=result.original_text,
+            corrected_source=None if mode_filter == "normal" else result.corrected_source,
+            source_grammar_note=None if mode_filter == "normal" else result.source_grammar_note,
+            translations=cloned_items,
+            used_ai=False if mode_filter == "normal" else result.used_ai,
+        )
+
+    def _cache_scope(self) -> str:
+        if not self._settings.has_ai_provider():
+            return "free"
+        return f"{self._settings.translation_provider}:{self._settings.gemini_model}:{self._settings.openai_model}"
+
+    def _get_cached_result(
+        self,
+        text: str,
+        source_lang: str,
+        target_langs: list[str],
+        mode: str,
+    ) -> TranslationResult | None:
+        scope = self._cache_scope()
+        targets_key = tuple(target_langs)
+        exact_key = (text, source_lang, targets_key, mode, scope)
+        if exact_key in self._result_cache:
+            self._result_cache.move_to_end(exact_key)
+            return self._clone_result(self._result_cache[exact_key])
+
+        if mode in {"normal", "grammar"}:
+            both_key = (text, source_lang, targets_key, "both", scope)
+            if both_key in self._result_cache:
+                self._result_cache.move_to_end(both_key)
+                return self._clone_result(self._result_cache[both_key], mode_filter=mode)
+        return None
+
+    def _store_cached_result(
+        self,
+        text: str,
+        source_lang: str,
+        target_langs: list[str],
+        mode: str,
+        result: TranslationResult,
+    ) -> None:
+        if not result.translations:
+            return
+        key = (text, source_lang, tuple(target_langs), mode, self._cache_scope())
+        self._result_cache[key] = self._clone_result(result)
+        self._result_cache.move_to_end(key)
+        while len(self._result_cache) > self._max_cache:
+            self._result_cache.popitem(last=False)
 
     async def translate(
         self,
@@ -60,8 +176,15 @@ class TranslatorService:
         source_lang: str,
         target_langs: list[str],
         mode: str,
+        *,
+        bypass_cache: bool = False,
     ) -> TranslationResult:
         cleaned = text.strip()
+        if not bypass_cache:
+            cached = self._get_cached_result(cleaned, source_lang, target_langs, mode)
+            if cached is not None:
+                return cached
+
         result = TranslationResult(
             source_lang=source_lang,
             original_text=cleaned,
@@ -125,6 +248,7 @@ class TranslatorService:
                 )
             )
 
+        self._store_cached_result(cleaned, source_lang, target_langs, mode, result)
         return result
 
     async def _translate_normal_batch(
@@ -164,19 +288,20 @@ class TranslatorService:
 
         # 1) Fast async Google Translate GTX endpoint
         try:
-            async with httpx.AsyncClient(timeout=4.0, headers=self._BROWSER_HEADERS) as client:
-                resp = await client.get(
-                    "https://translate.googleapis.com/translate_a/single",
-                    params={
-                        "client": "gtx",
-                        "sl": src_code,
-                        "tl": tgt_code,
-                        "dt": "t",
-                        "q": text,
-                    },
-                )
-                resp.raise_for_status()
-                data = resp.json()
+            client = await self._get_client(browser=True)
+            resp = await client.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params={
+                    "client": "gtx",
+                    "sl": src_code,
+                    "tl": tgt_code,
+                    "dt": "t",
+                    "q": text,
+                },
+                timeout=4.0,
+            )
+            resp.raise_for_status()
+            data = resp.json()
             if isinstance(data, list) and data and isinstance(data[0], list):
                 translated = "".join(
                     str(seg[0]) for seg in data[0] if isinstance(seg, list) and seg and seg[0]
@@ -188,18 +313,19 @@ class TranslatorService:
 
         # 2) Fallback: Google clients5 dict-chrome-ex endpoint
         try:
-            async with httpx.AsyncClient(timeout=4.0, headers=self._BROWSER_HEADERS) as client:
-                resp = await client.get(
-                    "https://clients5.google.com/translate_a/t",
-                    params={
-                        "client": "dict-chrome-ex",
-                        "sl": src_code,
-                        "tl": tgt_code,
-                        "q": text,
-                    },
-                )
-                resp.raise_for_status()
-                data = resp.json()
+            client = await self._get_client(browser=True)
+            resp = await client.get(
+                "https://clients5.google.com/translate_a/t",
+                params={
+                    "client": "dict-chrome-ex",
+                    "sl": src_code,
+                    "tl": tgt_code,
+                    "q": text,
+                },
+                timeout=4.0,
+            )
+            resp.raise_for_status()
+            data = resp.json()
             translated = self._extract_clients5_text(data)
             if translated:
                 return translated
@@ -215,13 +341,14 @@ class TranslatorService:
         mm_src = SUPPORTED_LANGUAGES[source_lang]["mymemory_code"]
         mm_tgt = SUPPORTED_LANGUAGES[target_lang]["mymemory_code"]
         try:
-            async with httpx.AsyncClient(timeout=4.0) as client:
-                resp = await client.get(
-                    "https://api.mymemory.translated.net/get",
-                    params={"q": text[:500], "langpair": f"{mm_src}|{mm_tgt}"},
-                )
-                resp.raise_for_status()
-                data = resp.json()
+            client = await self._get_client(browser=False)
+            resp = await client.get(
+                "https://api.mymemory.translated.net/get",
+                params={"q": text[:500], "langpair": f"{mm_src}|{mm_tgt}"},
+                timeout=4.0,
+            )
+            resp.raise_for_status()
+            data = resp.json()
             translated = str(data.get("responseData", {}).get("translatedText") or "").strip()
             if translated and translated.upper() != "QUERY LENGTH LIMIT EXCEEDED. MAX ALLOWED QUERY : 500 CHARS":
                 return translated
@@ -291,8 +418,19 @@ class TranslatorService:
         src = self._BING_LANG_MAP.get(source_lang, source_lang)
         tgt = self._BING_LANG_MAP.get(target_lang, target_lang)
         try:
-            async with httpx.AsyncClient(timeout=10.0, headers=self._BROWSER_HEADERS, follow_redirects=True) as client:
-                creds = await self._get_bing_creds(client)
+            client = await self._get_client(browser=True)
+            creds = await self._get_bing_creds(client)
+            if not creds:
+                return None
+            ig, key, token = creds
+            resp = await client.post(
+                f"https://www.bing.com/ttranslatev3?isVertical=1&&IG={ig}&IID=translator.5023.1",
+                headers={"Origin": "https://www.bing.com", "Referer": "https://www.bing.com/translator"},
+                data={"fromLang": src, "to": tgt, "text": text, "token": token, "key": key},
+                timeout=10.0,
+            )
+            if resp.status_code in {401, 403}:
+                creds = await self._get_bing_creds(client, force_refresh=True)
                 if not creds:
                     return None
                 ig, key, token = creds
@@ -300,19 +438,10 @@ class TranslatorService:
                     f"https://www.bing.com/ttranslatev3?isVertical=1&&IG={ig}&IID=translator.5023.1",
                     headers={"Origin": "https://www.bing.com", "Referer": "https://www.bing.com/translator"},
                     data={"fromLang": src, "to": tgt, "text": text, "token": token, "key": key},
+                    timeout=10.0,
                 )
-                if resp.status_code in {401, 403}:
-                    creds = await self._get_bing_creds(client, force_refresh=True)
-                    if not creds:
-                        return None
-                    ig, key, token = creds
-                    resp = await client.post(
-                        f"https://www.bing.com/ttranslatev3?isVertical=1&&IG={ig}&IID=translator.5023.1",
-                        headers={"Origin": "https://www.bing.com", "Referer": "https://www.bing.com/translator"},
-                        data={"fromLang": src, "to": tgt, "text": text, "token": token, "key": key},
-                    )
-                resp.raise_for_status()
-                payload = resp.json()
+            resp.raise_for_status()
+            payload = resp.json()
             if isinstance(payload, list) and payload:
                 translations = payload[0].get("translations") or []
                 if translations and translations[0].get("text"):
@@ -400,54 +529,105 @@ class TranslatorService:
             f"Văn bản gốc:\n{text}"
         )
 
+    def _gemini_candidate_models(self, *, multimodal: bool = False) -> list[str]:
+        pool = (
+            self._settings.gemini_model,
+            "gemini-3.1-flash-lite-preview",
+            "gemini-3-flash-preview",
+            "gemini-2.5-flash" if multimodal else "gemini-3.5-flash-lite",
+            "gemini-flash-latest" if multimodal else "gemini-flash-lite-latest",
+        )
+        candidate_models: list[str] = []
+        for m in pool:
+            if m and m not in candidate_models:
+                candidate_models.append(m)
+        return candidate_models
+
     async def _call_gemini(self, prompt: str) -> str | None:
+        return await self._call_gemini_parts([{"text": prompt}], multimodal=False)
+
+    async def _call_gemini_parts(self, parts: list[dict], *, multimodal: bool = False) -> str | None:
         api_key = self._settings.gemini_api_key
         if not api_key:
             return None
 
-        candidate_models: list[str] = []
-        for m in (
-            self._settings.gemini_model,
-            "gemini-3.1-flash-lite-preview",
-            "gemini-3-flash-preview",
-            "gemini-3.5-flash-lite",
-            "gemini-flash-lite-latest",
-        ):
-            if m and m not in candidate_models:
-                candidate_models.append(m)
-
+        candidate_models = self._gemini_candidate_models(multimodal=multimodal)
         headers = {
             "x-goog-api-key": api_key,
             "Content-Type": "application/json",
         }
         payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
+            "contents": [{"parts": parts}],
             "generationConfig": {
                 "temperature": 0.2,
                 "responseMimeType": "application/json",
             },
         }
 
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            for model in candidate_models:
-                url = (
-                    f"https://generativelanguage.googleapis.com/v1beta/models/"
-                    f"{model}:generateContent"
-                )
-                try:
-                    resp = await client.post(url, headers=headers, json=payload)
-                    resp.raise_for_status()
-                    data = resp.json()
-                    candidates = data.get("candidates") or []
-                    if not candidates:
-                        continue
-                    parts = candidates[0].get("content", {}).get("parts", [])
-                    text = "".join(part.get("text", "") for part in parts).strip()
-                    if text:
-                        return text
-                except Exception as exc:
-                    logger.warning("Gemini API error (%s): %s", model, exc)
+        client = await self._get_client(browser=False)
+        timeout = 20.0 if multimodal else 12.0
+        for model in candidate_models:
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:generateContent"
+            )
+            try:
+                resp = await client.post(url, headers=headers, json=payload, timeout=timeout)
+                resp.raise_for_status()
+                data = resp.json()
+                candidates = data.get("candidates") or []
+                if not candidates:
+                    continue
+                resp_parts = candidates[0].get("content", {}).get("parts", [])
+                text = "".join(part.get("text", "") for part in resp_parts).strip()
+                if text:
+                    return text
+            except Exception as exc:
+                logger.warning("Gemini API error (%s): %s", model, exc)
         return None
+
+    async def transcribe_audio(
+        self,
+        audio_bytes: bytes,
+        mime_type: str = "audio/ogg",
+    ) -> dict[str, str] | None:
+        """Transcribe a voice note / audio clip in vi/en/zh-CN using Gemini multimodal."""
+        if not audio_bytes or not self._settings.gemini_api_key:
+            return None
+
+        encoded = base64.b64encode(audio_bytes).decode("ascii")
+        prompt = (
+            "Listen carefully to this audio recording and transcribe the exact spoken words verbatim "
+            "in their original language (Vietnamese 'vi', English 'en', or Simplified Chinese 'zh-CN'). "
+            "Do NOT translate it yet. Return ONLY valid JSON:\n"
+            '{"transcript": "...", "language": "vi" | "en" | "zh-CN"}'
+        )
+        raw = await self._call_gemini_parts(
+            [
+                {"text": prompt},
+                {"inlineData": {"mimeType": mime_type, "data": encoded}},
+            ],
+            multimodal=True,
+        )
+        if not raw:
+            return None
+
+        cleaned = _CODE_FENCE_RE.sub("", raw.strip()).strip()
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError:
+            return None
+
+        if not isinstance(parsed, dict):
+            return None
+        transcript = str(parsed.get("transcript") or "").strip()
+        if not transcript:
+            return None
+
+        lang = str(parsed.get("language") or "").strip()
+        if lang not in SUPPORTED_LANGUAGES:
+            lang = detect_language(transcript)
+        return {"transcript": transcript, "language": lang}
 
     async def _call_openai(self, prompt: str) -> str | None:
         api_key = self._settings.openai_api_key
@@ -468,10 +648,10 @@ class TranslatorService:
             ],
         }
         try:
-            async with httpx.AsyncClient(timeout=25.0) as client:
-                resp = await client.post(url, headers=headers, json=payload)
-                resp.raise_for_status()
-                data = resp.json()
+            client = await self._get_client(browser=False)
+            resp = await client.post(url, headers=headers, json=payload, timeout=25.0)
+            resp.raise_for_status()
+            data = resp.json()
             choices = data.get("choices") or []
             if not choices:
                 return None
@@ -532,8 +712,10 @@ class TranslatorService:
         corrected_source = _basic_polish(text, source_lang)
         source_fixes: list[str] = []
 
+        client = await self._get_client(browser=False)
+
         if source_lang == "en":
-            lt_fixed, lt_notes = await _languagetool_fix_english(corrected_source)
+            lt_fixed, lt_notes = await _languagetool_fix_english(corrected_source, client=client)
             if lt_fixed and lt_fixed != corrected_source:
                 corrected_source = lt_fixed
                 source_fixes.extend(lt_notes)
@@ -554,7 +736,7 @@ class TranslatorService:
             polished = _basic_polish(translated, lang)
 
             if lang == "en":
-                lt_out, lt_out_notes = await _languagetool_fix_english(polished)
+                lt_out, lt_out_notes = await _languagetool_fix_english(polished, client=client)
                 if lt_out and lt_out != polished:
                     polished = lt_out
                     note = "Đã rà soát lại ngữ pháp Tiếng Anh."
@@ -593,43 +775,36 @@ def _basic_polish(text: str, lang: str) -> str:
     return cleaned
 
 
-async def _languagetool_fix_english(text: str) -> tuple[str, list[str]]:
+async def _languagetool_fix_english(
+    text: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[str, list[str]]:
     """Use public LanguageTool API to fix common English grammar/spelling issues."""
     if len(text) > 1500:
-        # 6) Final fallback: AI literal translation when free endpoints are rate-limited on Cloud
-        if self._settings.has_ai_provider():
-            ai_literal = await self._translate_literal_with_ai(text, source_lang, target_lang)
-            if ai_literal:
-                return ai_literal
-
         return text, []
 
     try:
-        async with httpx.AsyncClient(timeout=6.0) as client:
+        if client is not None:
             resp = await client.post(
                 "https://api.languagetool.org/v2/check",
                 data={"text": text, "language": "en-US"},
+                timeout=6.0,
             )
-            resp.raise_for_status()
-            data = resp.json()
+        else:
+            async with httpx.AsyncClient(timeout=6.0) as local_client:
+                resp = await local_client.post(
+                    "https://api.languagetool.org/v2/check",
+                    data={"text": text, "language": "en-US"},
+                )
+        resp.raise_for_status()
+        data = resp.json()
     except Exception as exc:
         logger.debug("LanguageTool check skipped: %s", exc)
-        # 6) Final fallback: AI literal translation when free endpoints are rate-limited on Cloud
-        if self._settings.has_ai_provider():
-            ai_literal = await self._translate_literal_with_ai(text, source_lang, target_lang)
-            if ai_literal:
-                return ai_literal
-
         return text, []
 
     matches = data.get("matches") or []
     if not matches:
-        # 6) Final fallback: AI literal translation when free endpoints are rate-limited on Cloud
-        if self._settings.has_ai_provider():
-            ai_literal = await self._translate_literal_with_ai(text, source_lang, target_lang)
-            if ai_literal:
-                return ai_literal
-
         return text, []
 
     # Apply replacements from right to left so offsets stay valid
@@ -646,12 +821,6 @@ async def _languagetool_fix_english(text: str) -> tuple[str, list[str]]:
             edits.append((offset, length, replacement, msg))
 
     if not edits:
-        # 6) Final fallback: AI literal translation when free endpoints are rate-limited on Cloud
-        if self._settings.has_ai_provider():
-            ai_literal = await self._translate_literal_with_ai(text, source_lang, target_lang)
-            if ai_literal:
-                return ai_literal
-
         return text, []
 
     edits.sort(key=lambda item: item[0], reverse=True)

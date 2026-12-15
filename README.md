@@ -6,9 +6,9 @@ Chatbot **TeleWeb** (giao diện web phong cách Telegram Web) và **Telegram Bo
 
 1. **💬 Giao diện TeleWeb trực quan**: Chạy ngay trên trình duyệt tại `http://127.0.0.1:8765` (không cần Telegram token vẫn dùng đầy đủ mọi tính năng, hỗ trợ Sáng/Tối, nút bấm nhanh và phát âm thanh ngay trong khung chat).
 2. **⚡ Dịch thông thường**: Dịch nhanh, sát nghĩa gốc.
-3. **✨ Dịch chuẩn ngữ pháp**: Tự động kiểm tra & sửa lỗi ngữ pháp câu gốc, dịch lại tự nhiên và chuẩn ngữ pháp, kèm Pinyin (cho Tiếng Trung) và ghi chú ngữ pháp bằng Tiếng Việt.
-4. **🔊 Có âm thanh**: Tự động phát file âm thanh MP3 (giọng đọc neural tự nhiên qua `edge-tts`, dự phòng `gTTS`), đồng thời có nút **🔊 Nghe** ngay dưới mỗi kết quả dịch.
-5. **🔄 Chế độ song song (`Cả hai chế độ`)**: Hiển thị cả bản dịch thông thường lẫn bản dịch chuẩn ngữ pháp để tiện đối chiếu.
+3. **✨ Dịch chuẩn ngữ pháp**: Tự động kiểm tra & sửa lỗi ngữ pháp câu gốc (kèm gạch bỏ lỗi sai `<s>` và khung `code` chạm để sao chép), dịch lại tự nhiên và chuẩn ngữ pháp, kèm Pinyin (cho Tiếng Trung) và ghi chú ngữ pháp bằng Tiếng Việt.
+4. **🔊 Có âm thanh & Voice Note**: Tự động phát file âm thanh MP3 (`edge-tts` + `gTTS`), nút **🔊 Nghe** bền vững theo phiên, và hỗ trợ gửi **tin nhắn thoại (Voice)** để chép lời + sửa ngữ pháp + dịch trực tiếp.
+5. **🔄 Đổi chế độ tại chỗ & Inline Mode**: Chuyển nhanh `⚡ Thường` / `✨ Chuẩn` / `🔄 Cả hai` / `🙈 Ẩn ghi chú` ngay dưới mỗi tin nhắn; hỗ trợ gõ `@milo_dich_thuat_2026_bot <câu>` ngay trong bất kỳ khung chat nào trên Telegram Web.
 
 ---
 
@@ -82,8 +82,11 @@ Dự án đã cấu hình sẵn để chạy ổn định trên Cloud (không c�
 ## 💬 Các lệnh hỗ trợ (trong TeleWeb & Telegram)
 
 - `/start` — Bắt đầu & hiển thị chào mừng
+- `/dich [vi|en|zh] <câu>` — Dịch nhanh câu hoặc Reply vào tin nhắn cần dịch (hỗ trợ cả trong nhóm)
+- `/fix <câu>` — Sửa lỗi ngữ pháp & dịch chuẩn (hoặc Reply rồi gõ `/fix`)
 - `/lang` — Chọn ngôn ngữ đích (`Tự động`, `Tiếng Việt`, `Tiếng Anh`, `Tiếng Trung`, `Tất cả`)
 - `/mode` — Chọn chế độ (`Dịch thông thường`, `Dịch chuẩn ngữ pháp`, `Cả hai chế độ`)
 - `/audio` — Bật/tắt tự động phát âm thanh
 - `/status` — Xem cấu hình hiện tại
 - `/help` — Hướng dẫn sử dụng
+- **Inline Mode**: Gõ `@milo_dich_thuat_2026_bot nội dung` ở bất kỳ cuộc trò chuyện nào trên Telegram / `web.telegram.org`

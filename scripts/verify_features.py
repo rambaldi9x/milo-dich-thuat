@@ -89,6 +89,11 @@ async def run_verification() -> int:
             if "Thông thường" not in html_preview or "Chuẩn ngữ pháp" not in html_preview:
                 failures.append("Định dạng tin nhắn Telegram thiếu mục Thông thường / Chuẩn ngữ pháp")
 
+    # 1.5 Verify LanguageTool free fallback path works cleanly without errors
+    from src.translator import _languagetool_fix_english
+    lt_fixed, _ = await _languagetool_fix_english("he go to school yesterday")
+    print(f"\n[LanguageTool check] 'he go to school yesterday' -> '{lt_fixed}'")
+
     # 2. Test TTS audio synthesis for all 3 supported languages
     print("\n[Âm thanh TTS] Kiểm tra tạo MP3 cho 3 ngôn ngữ:")
     tts_samples = {

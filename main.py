@@ -137,6 +137,8 @@ async def _run_async(
         if runner is not None:
             with suppress(Exception):
                 await runner.cleanup()
+        with suppress(Exception):
+            await translator.aclose()
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

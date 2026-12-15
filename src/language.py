@@ -13,11 +13,20 @@ _VI_CHAR_RE = re.compile(
 # CJK Unified Ideographs (Simplified & Traditional Chinese)
 _ZH_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
 
-# Common unaccented Vietnamese words to help if someone types Vietnamese without tone marks
+# Unambiguously Vietnamese unaccented words (avoiding English homographs like "an", "on", "ban", "hay", "can", "may")
 _UNACCENTED_VI_WORDS = {
-    "toi", "ban", "khong", "duoc", "nhieu", "cam", "xin", "chao",
-    "lam", "gi", "nguoi", "nay", "kia", "nhu", "the", "nao",
-    "dich", "tieng", "viet", "trung", "anh", "muon", "biet", "cho",
+    "toi", "khong", "duoc", "nhieu", "cam", "xin", "chao",
+    "nguoi", "nay", "kia", "nhu", "the", "nao", "dich",
+    "tieng", "viet", "trung", "muon", "biet", "cho", "hom",
+    "ngay", "uong", "phe", "roi", "chua", "giup", "viec",
+    "thuong", "truong", "nhung", "thich", "nghe", "chuan",
+    "ngu", "phap", "xong", "chac", "cung", "minh", "chung",
+    "nhau", "luon", "nhe", "nua", "vay", "sao", "dau",
+    "qua", "rat", "dep", "vui", "buon", "nho", "yeu",
+    "gia", "dinh", "thoi", "tiet", "khoe", "tien", "mua",
+    "thue", "phong", "duong", "nuoc", "chay", "voi", "cua",
+    "trong", "ngoai", "tren", "duoi", "truoc", "di", "ve",
+    "anh", "chi", "em", "lam", "gi", "hoc",
 }
 
 
@@ -31,7 +40,7 @@ def detect_language(text: str) -> str:
     vi_count = len(_VI_CHAR_RE.findall(cleaned))
     latin_letters = len(re.findall(r"[a-zA-Z]", cleaned))
 
-    if zh_count > 0 and zh_count >= max(1, latin_letters // 3):
+    if zh_count > 0 and zh_count >= max(1, latin_letters // 3) and zh_count >= vi_count:
         return "zh-CN"
 
     if vi_count > 0:

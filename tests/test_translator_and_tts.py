@@ -1,24 +1,36 @@
-"""Tests for state store, message formatting, translator parsing, and TTS mocking."""
+"""Tests for state store, formatting, translator logic/caching, TTS, and Telegram bot handlers."""
 
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from telegram.constants import ChatType
+from telegram.error import BadRequest
 
-from src.bot import MiloTranslatorBot, _split_html_chunks, format_translation_message
+from src.bot import (
+    MiloTranslatorBot,
+    _format_strike_diff,
+    _split_html_chunks,
+    format_translation_message,
+)
 from src.config import Settings
 from src.state import UserStateStore
-from src.translator import TargetTranslation, TranslationResult, TranslatorService
+from src.translator import (
+    TargetTranslation,
+    TranslationResult,
+    TranslatorService,
+    _languagetool_fix_english,
+)
 from src.tts import TTSService
 
 
-def make_settings(tmp_path: Path) -> Settings:
+def make_settings(tmp_path: Path, *, gemini_api_key: str = "") -> Settings:
     return Settings(
         telegram_bot_token="123456:TEST_TOKEN",
         translation_provider="gemini",
-        gemini_api_key="",
-        gemini_model="gemini-2.5-flash",
+        gemini_api_key=gemini_api_key,
+        gemini_model="gemini-3.1-flash-lite-preview",
         openai_api_key="",
         openai_base_url="https://api.openai.com/v1",
         openai_model="gpt-4o-mini",
@@ -29,7 +41,67 @@ def make_settings(tmp_path: Path) -> Settings:
     )
 
 
-def test_user_state_persistence_and_audio_cache(tmp_path: Path):
+def make_bot_update(
+    text: str = "",
+    *,
+    callback_data: str | None = None,
+    chat_type: str = ChatType.PRIVATE,
+    reply_to_text: str | None = None,
+    reply_from_user_id: int | None = None,
+    voice_bytes: bytes | None = None,
+):
+    placeholder = SimpleNamespace(edit_text=AsyncMock())
+    chat = SimpleNamespace(type=chat_type, send_action=AsyncMock())
+    replied = (
+        SimpleNamespace(
+            text=reply_to_text,
+            caption=None,
+            from_user=SimpleNamespace(id=reply_from_user_id) if reply_from_user_id is not None else None,
+        )
+        if reply_to_text is not None
+        else None
+    )
+    voice = None
+    if voice_bytes is not None:
+        tg_file = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(voice_bytes)))
+        voice = SimpleNamespace(
+            file_size=len(voice_bytes),
+            mime_type="audio/ogg",
+            get_file=AsyncMock(return_value=tg_file),
+        )
+
+    message = SimpleNamespace(
+        text=text,
+        chat=chat,
+        reply_to_message=replied,
+        voice=voice,
+        audio=None,
+        reply_text=AsyncMock(return_value=placeholder),
+        reply_audio=AsyncMock(),
+    )
+    user = SimpleNamespace(id=4242)
+    query = (
+        SimpleNamespace(
+            data=callback_data,
+            message=message,
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        )
+        if callback_data is not None
+        else None
+    )
+    return (
+        SimpleNamespace(
+            effective_user=user,
+            message=message,
+            callback_query=query,
+            inline_query=None,
+        ),
+        placeholder,
+    )
+
+
+def test_user_state_persistence_and_deterministic_caches(tmp_path: Path):
     settings = make_settings(tmp_path)
     store = UserStateStore(settings)
 
@@ -37,17 +109,37 @@ def test_user_state_persistence_and_audio_cache(tmp_path: Path):
     assert prefs.target_lang == "auto"
     assert prefs.mode == "both"
     assert prefs.auto_audio is True
+    assert prefs.show_notes is True
 
-    store.update_prefs(1001, target_lang="zh-CN", mode="grammar", auto_audio=False)
+    store.update_prefs(1001, target_lang="zh-CN", mode="grammar", auto_audio=False, show_notes=False)
+    token_1 = store.register_audio_clip("en", "Hello world")
+    token_2 = store.register_audio_clip("en", "Hello world")
+    assert token_1 == token_2
+
+    msg_token = store.register_message_context(
+        text="he go home",
+        source_lang="en",
+        target_langs=["vi"],
+        mode="both",
+        show_notes=True,
+    )
 
     reloaded = UserStateStore(settings)
     prefs2 = reloaded.get_prefs(1001)
     assert prefs2.target_lang == "zh-CN"
     assert prefs2.mode == "grammar"
     assert prefs2.auto_audio is False
+    assert prefs2.show_notes is False
+    assert reloaded.get_audio_clip(token_1) == ("en", "Hello world")
 
-    token = store.register_audio_clip("en", "Hello world")
-    assert store.get_audio_clip(token) == ("en", "Hello world")
+    reloaded_ctx = reloaded.get_message_context(msg_token)
+    assert reloaded_ctx is not None
+    assert reloaded_ctx["text"] == "he go home"
+
+    updated_ctx = reloaded.update_message_context(msg_token, mode="normal", show_notes=False)
+    assert updated_ctx is not None
+    assert updated_ctx["mode"] == "normal"
+    assert updated_ctx["show_notes"] is False
 
 
 def test_parse_ai_json_handles_code_fence(tmp_path: Path):
@@ -72,32 +164,72 @@ def test_parse_ai_json_handles_code_fence(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_translator_both_mode_with_mocked_backends(tmp_path: Path):
-    settings = Settings(
-        telegram_bot_token="123456:TEST_TOKEN",
-        translation_provider="gemini",
-        gemini_api_key="fake-key",
-        gemini_model="gemini-2.5-flash",
-        openai_api_key="",
-        openai_base_url="https://api.openai.com/v1",
-        openai_model="gpt-4o-mini",
-        default_target_lang="auto",
-        default_mode="both",
-        default_auto_audio=True,
-        data_dir=tmp_path / "data",
-    )
-    service = TranslatorService(settings)
+async def test_languagetool_fix_english_handles_empty_errors_and_edits():
+    # Over-length text should safely return unchanged without NameError
+    long_text = "a " * 800
+    assert await _languagetool_fix_english(long_text) == (long_text, [])
+
+    # Empty matches response
+    ok_empty_resp = MagicMock()
+    ok_empty_resp.raise_for_status = MagicMock()
+    ok_empty_resp.json.return_value = {"matches": []}
+    mock_client_empty = SimpleNamespace(post=AsyncMock(return_value=ok_empty_resp))
+    assert await _languagetool_fix_english("Hello world.", client=mock_client_empty) == ("Hello world.", [])
+
+    # Match replacement from right to left
+    ok_edit_resp = MagicMock()
+    ok_edit_resp.raise_for_status = MagicMock()
+    ok_edit_resp.json.return_value = {
+        "matches": [
+            {
+                "offset": 3,
+                "length": 2,
+                "replacements": [{"value": "goes"}],
+                "shortMessage": "Agreement error",
+            }
+        ]
+    }
+    mock_client_edit = SimpleNamespace(post=AsyncMock(return_value=ok_edit_resp))
+    fixed, notes = await _languagetool_fix_english("He go home.", client=mock_client_edit)
+    assert fixed == "He goes home."
+    assert notes == ["Agreement error"]
+
+    # Network error fallback
+    mock_client_err = SimpleNamespace(post=AsyncMock(side_effect=RuntimeError("network down")))
+    assert await _languagetool_fix_english("He go home.", client=mock_client_err) == ("He go home.", [])
+
+
+@pytest.mark.asyncio
+async def test_translator_free_grammar_fallback_runs_without_ai(tmp_path: Path):
+    service = TranslatorService(make_settings(tmp_path, gemini_api_key=""))
+    with (
+        patch.object(service, "_google_translate", new=AsyncMock(return_value="hôm qua anh ấy đi học")),
+        patch("src.translator._languagetool_fix_english", new=AsyncMock(return_value=("He went to school yesterday.", ["Past tense"]))),
+    ):
+        result = await service.translate("he go to school yesterday", "en", ["vi"], "both")
+
+    assert result.used_ai is False
+    assert result.corrected_source == "He went to school yesterday."
+    assert result.translations[0].normal_text == "hôm qua anh ấy đi học"
+    assert result.translations[0].grammar_text == "Hôm qua anh ấy đi học."
+
+
+@pytest.mark.asyncio
+async def test_translator_both_mode_and_result_cache(tmp_path: Path):
+    service = TranslatorService(make_settings(tmp_path, gemini_api_key="fake-key"))
 
     ai_payload = {
         "corrected_source": "Hôm nay tôi đi làm.",
         "source_grammar_note": "Câu gốc đã chuẩn ngữ pháp.",
         "targets": {
             "en": {
+                "normal_text": "Today I go work",
                 "text": "I am going to work today.",
                 "pinyin": None,
                 "note": "Câu tự nhiên trong ngữ cảnh giao tiếp.",
             },
             "zh-CN": {
+                "normal_text": "今天我去工作",
                 "text": "今天我去上班。",
                 "pinyin": "Jīntiān wǒ qù shàngbān.",
                 "note": None,
@@ -105,35 +237,58 @@ async def test_translator_both_mode_with_mocked_backends(tmp_path: Path):
         },
     }
 
+    mock_google = AsyncMock(side_effect=["Today I go work", "今天我去工作"])
+    mock_ai = AsyncMock(return_value=ai_payload)
     with (
-        patch.object(service, "_google_translate", new=AsyncMock(side_effect=["Today I go work", "今天我去工作"])),
-        patch.object(service, "_translate_with_ai", new=AsyncMock(return_value=ai_payload)),
+        patch.object(service, "_google_translate", new=mock_google),
+        patch.object(service, "_translate_with_ai", new=mock_ai),
     ):
         result = await service.translate("Hôm nay tôi đi làm", "vi", ["en", "zh-CN"], "both")
+        # Second call with mode='both' and derived 'normal'/'grammar' must hit LRU cache
+        cached_both = await service.translate("Hôm nay tôi đi làm", "vi", ["en", "zh-CN"], "both")
+        cached_normal = await service.translate("Hôm nay tôi đi làm", "vi", ["en", "zh-CN"], "normal")
+        cached_grammar = await service.translate("Hôm nay tôi đi làm", "vi", ["en", "zh-CN"], "grammar")
 
+    assert mock_ai.await_count == 1
+    assert mock_google.await_count == 2
     assert result.used_ai is True
-    assert result.corrected_source == "Hôm nay tôi đi làm."
-    assert len(result.translations) == 2
-    assert result.translations[0].normal_text == "Today I go work"
-    assert result.translations[0].grammar_text == "I am going to work today."
-    assert result.translations[1].pinyin == "Jīntiān wǒ qù shàngbān."
+    assert cached_both.translations[0].grammar_text == "I am going to work today."
+    assert cached_normal.translations[0].normal_text == "Today I go work"
+    assert cached_normal.translations[0].grammar_text is None
+    assert cached_grammar.translations[1].pinyin == "Jīntiān wǒ qù shàngbān."
+    assert cached_grammar.translations[1].normal_text is None
 
     html_msg = format_translation_message(result, "both")
     assert "Thông thường" in html_msg
     assert "Chuẩn ngữ pháp" in html_msg
+    assert "<code>I am going to work today.</code>" in html_msg
     assert "Jīntiān wǒ qù shàngbān." in html_msg
 
 
 @pytest.mark.asyncio
-async def test_tts_falls_back_to_gtts():
+async def test_transcribe_audio_parses_gemini_multimodal(tmp_path: Path):
+    service = TranslatorService(make_settings(tmp_path, gemini_api_key="fake-key"))
+    with patch.object(
+        service,
+        "_call_gemini_parts",
+        new=AsyncMock(return_value='{"transcript": "Hello Milo", "language": "en"}'),
+    ):
+        stt = await service.transcribe_audio(b"OGG_AUDIO_BYTES", mime_type="audio/ogg")
+    assert stt == {"transcript": "Hello Milo", "language": "en"}
+
+
+@pytest.mark.asyncio
+async def test_tts_falls_back_to_gtts_and_caches_bytes():
     tts = TTSService()
     with (
         patch.object(tts, "_synthesize_edge_tts", new=AsyncMock(return_value=None)),
         patch.object(tts, "_synthesize_gtts", new=AsyncMock(return_value=b"MP3_BYTES")) as mock_gtts,
     ):
-        audio = await tts.synthesize("Xin chào", "vi")
+        audio1 = await tts.synthesize("Xin chào", "vi")
+        audio2 = await tts.synthesize("Xin chào", "vi")
 
-    assert audio == b"MP3_BYTES"
+    assert audio1 == b"MP3_BYTES"
+    assert audio2 == b"MP3_BYTES"
     mock_gtts.assert_awaited_once_with("Xin chào", "vi")
 
 
@@ -142,59 +297,75 @@ def test_bot_application_builds_cleanly(tmp_path: Path):
     bot = MiloTranslatorBot(settings)
     app = bot.build_application()
     assert app is not None
-    assert len(app.handlers[0]) >= 7
+    assert len(app.handlers[0]) >= 11
 
 
-def test_split_html_chunks_preserves_lines():
+def test_format_diff_escaping_notes_toggle_and_chunking():
+    diff = _format_strike_diff("he go <home>", "He goes <home>.", "en")
+    assert "<s>he</s>" in diff
+    assert "<s>go</s>" in diff
+    assert "&lt;home&gt;" in diff
+
+    res = TranslationResult(
+        source_lang="en",
+        original_text="he go <home>",
+        corrected_source="He goes <home>.",
+        source_grammar_note="Note <1>",
+        translations=[
+            TargetTranslation(
+                target_lang="vi",
+                normal_text="anh ấy về <nhà>",
+                grammar_text="Anh ấy về <nhà>.",
+                grammar_note="Giải thích <vi>",
+            )
+        ],
+    )
+    msg_with_notes = format_translation_message(res, "both", show_notes=True)
+    assert "<s>he</s>" in msg_with_notes
+    assert "<code>Anh ấy về &lt;nhà&gt;.</code>" in msg_with_notes
+    assert "Note &lt;1&gt;" in msg_with_notes
+    assert "Giải thích &lt;vi&gt;" in msg_with_notes
+
+    msg_no_notes = format_translation_message(res, "both", show_notes=False)
+    assert "Note &lt;1&gt;" not in msg_no_notes
+    assert "Giải thích &lt;vi&gt;" not in msg_no_notes
+
     lines = [f"<b>Line {i}</b>" for i in range(10)]
-    text = "\n".join(lines)
-    chunks = _split_html_chunks(text, max_len=40)
+    chunks = _split_html_chunks("\n".join(lines), max_len=40)
     assert len(chunks) > 1
     for chunk in chunks:
         assert len(chunk) <= 40
         assert chunk.count("<b>") == chunk.count("</b>")
 
+    giant_line = "<b>" + ("x" * 100) + "</b>"
+    giant_chunks = _split_html_chunks(giant_line, max_len=40)
+    assert len(giant_chunks) == 3
+    assert all(len(c) <= 40 for c in giant_chunks)
+
 
 @pytest.mark.asyncio
-async def test_bot_commands_callbacks_and_text_with_audio(tmp_path: Path):
+async def test_bot_commands_callbacks_placeholder_and_inline_mode_switch(tmp_path: Path):
     settings = make_settings(tmp_path)
     bot = MiloTranslatorBot(settings)
-
-    def make_update(text: str = "", callback_data: str | None = None):
-        chat = SimpleNamespace(send_action=AsyncMock())
-        message = SimpleNamespace(
-            text=text,
-            chat=chat,
-            reply_text=AsyncMock(),
-            reply_audio=AsyncMock(),
-        )
-        user = SimpleNamespace(id=4242)
-        query = (
-            SimpleNamespace(
-                data=callback_data,
-                message=message,
-                answer=AsyncMock(),
-                edit_message_text=AsyncMock(),
-            )
-            if callback_data is not None
-            else None
-        )
-        return SimpleNamespace(effective_user=user, message=message, callback_query=query)
-
-    ctx = SimpleNamespace()
+    ctx = SimpleNamespace(args=[], bot=SimpleNamespace(id=999, username="milo_bot"))
 
     # /start
-    upd_start = make_update("/start")
+    upd_start, _ = make_bot_update("/start")
     await bot.cmd_start(upd_start, ctx)
     upd_start.message.reply_text.assert_awaited_once()
     assert "Milo Dịch Thuật" in upd_start.message.reply_text.call_args.args[0]
 
-    # Change target language via callback -> zh-CN, mode -> both, audio -> on
-    upd_cb = make_update(callback_data="set_lang:zh-CN")
+    # Change target language via callback -> zh-CN, and handle "Message is not modified" safely
+    upd_cb, _ = make_bot_update(callback_data="set_lang:zh-CN")
     await bot.handle_callback(upd_cb, ctx)
     assert bot.state.get_prefs(4242).target_lang == "zh-CN"
 
-    # Translate text and verify reply + auto TTS audio + inline TTS callback
+    upd_cb_dup, _ = make_bot_update(callback_data="set_lang:zh-CN")
+    upd_cb_dup.callback_query.edit_message_text = AsyncMock(
+        side_effect=BadRequest("Message is not modified")
+    )
+    await bot.handle_callback(upd_cb_dup, ctx)  # Should not raise
+
     fake_result = TranslationResult(
         source_lang="en",
         original_text="he go home",
@@ -212,25 +383,119 @@ async def test_bot_commands_callbacks_and_text_with_audio(tmp_path: Path):
         used_ai=True,
     )
     with (
-        patch.object(bot.translator, "translate", new=AsyncMock(return_value=fake_result)),
+        patch.object(bot.translator, "translate", new=AsyncMock(return_value=fake_result)) as mock_tr,
         patch.object(bot.tts, "synthesize", new=AsyncMock(return_value=b"FAKE_MP3")) as mock_tts,
     ):
-        upd_txt = make_update("he go home")
+        upd_txt, placeholder = make_bot_update("he go home")
         await bot.handle_text(upd_txt, ctx)
 
+        # Placeholder sent then edited in place with final translation + inline buttons
         upd_txt.message.reply_text.assert_awaited_once()
-        reply_markup = upd_txt.message.reply_text.call_args.kwargs["reply_markup"]
+        placeholder.edit_text.assert_awaited_once()
+        final_html = placeholder.edit_text.call_args.args[0]
+        assert "<code>他回家了。</code>" in final_html
+        reply_markup = placeholder.edit_text.call_args.kwargs["reply_markup"]
         assert reply_markup is not None
-        tts_callback = reply_markup.inline_keyboard[0][0].callback_data
-        assert tts_callback.startswith("tts:")
+
+        all_callbacks = [btn.callback_data for row in reply_markup.inline_keyboard for btn in row]
+        tts_callback = next(c for c in all_callbacks if c.startswith("tts:"))
+        mode_callback = next(c for c in all_callbacks if c.startswith("msg_mode:") and c.endswith(":normal"))
+        notes_callback = next(c for c in all_callbacks if c.startswith("msg_notes:"))
 
         upd_txt.message.reply_audio.assert_awaited_once()
         mock_tts.assert_awaited_once_with("他回家了。", "zh-CN")
 
         # Click inline TTS button
-        upd_tts_cb = make_update(callback_data=tts_callback)
+        upd_tts_cb, _ = make_bot_update(callback_data=tts_callback)
         await bot.handle_callback(upd_tts_cb, ctx)
         upd_tts_cb.message.reply_audio.assert_awaited_once()
+
+        # Click inline mode switch -> normal
+        upd_mode_cb, _ = make_bot_update(callback_data=mode_callback)
+        await bot.handle_callback(upd_mode_cb, ctx)
+        upd_mode_cb.callback_query.edit_message_text.assert_awaited_once()
+        assert "Thông thường" in upd_mode_cb.callback_query.edit_message_text.call_args.args[0]
+        assert "Chuẩn ngữ pháp" not in upd_mode_cb.callback_query.edit_message_text.call_args.args[0]
+
+        # Click inline notes toggle
+        upd_notes_cb, _ = make_bot_update(callback_data=notes_callback)
+        await bot.handle_callback(upd_notes_cb, ctx)
+        assert mock_tr.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_bot_group_behavior_commands_inline_and_voice(tmp_path: Path):
+    settings = make_settings(tmp_path, gemini_api_key="fake-key")
+    bot = MiloTranslatorBot(settings)
+    ctx = SimpleNamespace(args=[], bot=SimpleNamespace(id=999, username="milo_bot"))
+
+    # Group chatter without mention/reply is ignored
+    upd_group_noise, _ = make_bot_update("hello everyone", chat_type=ChatType.GROUP)
+    with patch.object(bot.translator, "translate", new=AsyncMock()) as mock_tr:
+        await bot.handle_text(upd_group_noise, ctx)
+        mock_tr.assert_not_awaited()
+
+    # /fix replying to a message translates the replied text in grammar mode
+    fake_fix_res = TranslationResult(
+        source_lang="en",
+        original_text="he go school",
+        corrected_source="He goes to school.",
+        source_grammar_note="Fixed verb & preposition.",
+        translations=[
+            TargetTranslation(
+                target_lang="vi",
+                grammar_text="Anh ấy đi học.",
+            )
+        ],
+    )
+    upd_fix, fix_placeholder = make_bot_update(
+        "/fix",
+        reply_to_text="he go school",
+        reply_from_user_id=123,
+    )
+    bot.state.update_prefs(4242, auto_audio=False)
+    with patch.object(bot.translator, "translate", new=AsyncMock(return_value=fake_fix_res)) as mock_tr:
+        await bot.cmd_fix(upd_fix, ctx)
+        mock_tr.assert_awaited_once_with("he go school", "en", ["vi"], "grammar")
+        fix_placeholder.edit_text.assert_awaited_once()
+
+    # Inline query empty & non-empty
+    iq_empty = SimpleNamespace(query="", answer=AsyncMock())
+    await bot.handle_inline_query(
+        SimpleNamespace(inline_query=iq_empty, effective_user=SimpleNamespace(id=4242)),
+        ctx,
+    )
+    iq_empty.answer.assert_awaited_once()
+    assert iq_empty.answer.call_args.args[0][0].id == "milo_guide"
+
+    iq_filled = SimpleNamespace(query="hello", answer=AsyncMock())
+    fake_iq_res = TranslationResult(
+        source_lang="en",
+        original_text="hello",
+        translations=[TargetTranslation(target_lang="vi", normal_text="xin chào", grammar_text="Xin chào.")],
+    )
+    with patch.object(bot.translator, "translate", new=AsyncMock(return_value=fake_iq_res)):
+        await bot.handle_inline_query(
+            SimpleNamespace(inline_query=iq_filled, effective_user=SimpleNamespace(id=4242)),
+            ctx,
+        )
+    iq_filled.answer.assert_awaited_once()
+    articles = iq_filled.answer.call_args.args[0]
+    assert len(articles) == 3
+
+    # Voice note handling
+    upd_voice, voice_placeholder = make_bot_update(voice_bytes=b"OGG_VOICE_BYTES")
+    with (
+        patch.object(
+            bot.translator,
+            "transcribe_audio",
+            new=AsyncMock(return_value={"transcript": "he go school", "language": "en"}),
+        ),
+        patch.object(bot.translator, "translate", new=AsyncMock(return_value=fake_fix_res)),
+    ):
+        await bot.handle_voice(upd_voice, ctx)
+    voice_placeholder.edit_text.assert_awaited()
+    assert "Nhận diện giọng nói" in voice_placeholder.edit_text.call_args.args[0]
 
 
 def test_extract_clients5_text_variants():
@@ -242,20 +507,7 @@ def test_extract_clients5_text_variants():
 
 @pytest.mark.asyncio
 async def test_translate_literal_with_ai_parses_json(tmp_path: Path):
-    settings = Settings(
-        telegram_bot_token="123456:TEST_TOKEN",
-        translation_provider="gemini",
-        gemini_api_key="fake-key",
-        gemini_model="gemini-3.1-flash-lite-preview",
-        openai_api_key="",
-        openai_base_url="https://api.openai.com/v1",
-        openai_model="gpt-4o-mini",
-        default_target_lang="auto",
-        default_mode="both",
-        default_auto_audio=True,
-        data_dir=tmp_path / "data",
-    )
-    service = TranslatorService(settings)
+    service = TranslatorService(make_settings(tmp_path, gemini_api_key="fake-key"))
     with patch.object(service, "_call_ai_raw", new=AsyncMock(return_value='{"translation": "Hôm qua anh ấy đi học."}')):
         out = await service._translate_literal_with_ai("he go to school yesterday", "en", "vi")
     assert out == "Hôm qua anh ấy đi học."
@@ -263,20 +515,7 @@ async def test_translate_literal_with_ai_parses_json(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_both_mode_uses_ai_normal_text_when_free_returns_original(tmp_path: Path):
-    settings = Settings(
-        telegram_bot_token="123456:TEST_TOKEN",
-        translation_provider="gemini",
-        gemini_api_key="fake-key",
-        gemini_model="gemini-3.1-flash-lite-preview",
-        openai_api_key="",
-        openai_base_url="https://api.openai.com/v1",
-        openai_model="gpt-4o-mini",
-        default_target_lang="auto",
-        default_mode="both",
-        default_auto_audio=True,
-        data_dir=tmp_path / "data",
-    )
-    service = TranslatorService(settings)
+    service = TranslatorService(make_settings(tmp_path, gemini_api_key="fake-key"))
     ai_payload = {
         "corrected_source": "He went to school yesterday.",
         "source_grammar_note": "Sửa thì quá khứ: go -> went.",
@@ -297,8 +536,3 @@ async def test_both_mode_uses_ai_normal_text_when_free_returns_original(tmp_path
 
     assert result.translations[0].normal_text == "anh ấy đi học hôm qua"
     assert result.translations[0].grammar_text == "Hôm qua anh ấy đã đi học."
-
-
-
-
-

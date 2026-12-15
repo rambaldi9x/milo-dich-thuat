@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+from collections import OrderedDict
 
 import edge_tts
 from gtts import gTTS
@@ -17,6 +18,10 @@ logger = logging.getLogger(__name__)
 class TTSService:
     """Generates MP3 audio bytes in memory for Vietnamese, English, and Chinese."""
 
+    def __init__(self, max_cache: int = 256) -> None:
+        self._max_cache = max_cache
+        self._audio_cache: OrderedDict[tuple[str, str], bytes] = OrderedDict()
+
     async def synthesize(self, text: str, lang_code: str) -> bytes | None:
         cleaned = text.strip()
         if not cleaned or lang_code not in SUPPORTED_LANGUAGES:
@@ -26,11 +31,22 @@ class TTSService:
         if len(cleaned) > 1200:
             cleaned = cleaned[:1200].rstrip()
 
-        audio = await self._synthesize_edge_tts(cleaned, lang_code)
-        if audio:
-            return audio
+        cache_key = (lang_code, cleaned)
+        if cache_key in self._audio_cache:
+            self._audio_cache.move_to_end(cache_key)
+            return self._audio_cache[cache_key]
 
-        return await self._synthesize_gtts(cleaned, lang_code)
+        audio = await self._synthesize_edge_tts(cleaned, lang_code)
+        if not audio:
+            audio = await self._synthesize_gtts(cleaned, lang_code)
+
+        if audio:
+            self._audio_cache[cache_key] = audio
+            self._audio_cache.move_to_end(cache_key)
+            while len(self._audio_cache) > self._max_cache:
+                self._audio_cache.popitem(last=False)
+
+        return audio
 
     async def _synthesize_edge_tts(self, text: str, lang_code: str) -> bytes | None:
         info = SUPPORTED_LANGUAGES[lang_code]

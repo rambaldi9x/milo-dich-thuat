@@ -152,6 +152,7 @@ class TeleWebApp:
         target_lang = body.get("target_lang")
         mode = body.get("mode")
         auto_audio = body.get("auto_audio")
+        show_notes = body.get("show_notes")
 
         if target_lang is not None and target_lang not in TARGET_OPTIONS:
             return web.json_response({"error": "Ngôn ngữ đích không hợp lệ."}, status=400)
@@ -159,12 +160,15 @@ class TeleWebApp:
             return web.json_response({"error": "Chế độ dịch không hợp lệ."}, status=400)
         if auto_audio is not None and not isinstance(auto_audio, bool):
             return web.json_response({"error": "auto_audio phải là boolean."}, status=400)
+        if show_notes is not None and not isinstance(show_notes, bool):
+            return web.json_response({"error": "show_notes phải là boolean."}, status=400)
 
         prefs = self.state.update_prefs(
             session_id,
             target_lang=target_lang,
             mode=mode,
             auto_audio=auto_audio,
+            show_notes=show_notes,
         )
         return web.json_response(self._serialize_status(prefs))
 

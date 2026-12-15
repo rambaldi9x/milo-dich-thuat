@@ -54,7 +54,13 @@ async def test_teleweb_index_health_and_prefs(tmp_path: Path):
 
         resp_prefs = await client.post(
             "/api/prefs",
-            json={"session_id": "abc123", "target_lang": "zh-CN", "mode": "grammar", "auto_audio": False},
+            json={
+                "session_id": "abc123",
+                "target_lang": "zh-CN",
+                "mode": "grammar",
+                "auto_audio": False,
+                "show_notes": False,
+            },
         )
         assert resp_prefs.status == 200
         updated = await resp_prefs.json()
@@ -62,6 +68,7 @@ async def test_teleweb_index_health_and_prefs(tmp_path: Path):
             "target_lang": "zh-CN",
             "mode": "grammar",
             "auto_audio": False,
+            "show_notes": False,
         }
 
         resp_bad = await client.post("/api/prefs", json={"target_lang": "invalid"})
