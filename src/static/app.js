@@ -20,6 +20,9 @@
   const targetLangSelect = document.getElementById("targetLangSelect");
   const modeSelect = document.getElementById("modeSelect");
   const autoAudioToggle = document.getElementById("autoAudioToggle");
+  const audioLangPills = document.getElementById("audioLangPills");
+  const audioVoiceSelect = document.getElementById("audioVoiceSelect");
+  const audioRateSelect = document.getElementById("audioRateSelect");
   const showNotesToggle = document.getElementById("showNotesToggle");
   const engineStatusCard = document.getElementById("engineStatusCard");
   const headerStatus = document.getElementById("headerStatus");
@@ -33,6 +36,15 @@
 
   let audioQueue = [];
   let isPlayingQueue = false;
+  let currentPrefs = {
+    target_lang: "auto",
+    mode: "both",
+    auto_audio: true,
+    show_notes: true,
+    audio_langs: ["vi", "en", "zh-CN"],
+    audio_voice: "female",
+    audio_rate: "normal",
+  };
 
   if (window.Telegram && window.Telegram.WebApp) {
     try {
@@ -131,11 +143,24 @@
   function syncPrefsUI(statusData) {
     if (!statusData || !statusData.prefs) return;
     const prefs = statusData.prefs;
+    currentPrefs = { ...currentPrefs, ...prefs };
     targetLangSelect.value = prefs.target_lang;
     modeSelect.value = prefs.mode;
     autoAudioToggle.checked = Boolean(prefs.auto_audio);
     if (showNotesToggle && typeof prefs.show_notes === "boolean") {
       showNotesToggle.checked = Boolean(prefs.show_notes);
+    }
+    if (audioVoiceSelect && prefs.audio_voice) {
+      audioVoiceSelect.value = prefs.audio_voice;
+    }
+    if (audioRateSelect && prefs.audio_rate) {
+      audioRateSelect.value = prefs.audio_rate;
+    }
+    if (audioLangPills && Array.isArray(prefs.audio_langs)) {
+      audioLangPills.querySelectorAll(".audio-pill").forEach((pill) => {
+        const code = pill.getAttribute("data-lang");
+        pill.classList.toggle("active", prefs.audio_langs.includes(code));
+      });
     }
 
     if (typeof statusData.has_ai === "boolean") {
@@ -152,8 +177,10 @@
         <div>${tgLabel}</div>
       `;
       headerStatus.textContent = `bot • ${statusData.target_options[prefs.target_lang] || prefs.target_lang}`;
-      sidebarPreview.textContent = `${statusData.modes[prefs.mode] || prefs.mode} • ${prefs.auto_audio ? "🔊 Tự động đọc" : "🔇 Bấm nút nghe"}`;
     }
+    const audioLangCount = Array.isArray(currentPrefs.audio_langs) ? currentPrefs.audio_langs.length : 3;
+    const audioBadge = currentPrefs.auto_audio ? `🔊 Đọc ${audioLangCount} ngôn ngữ` : "🔇 Bấm nút nghe";
+    sidebarPreview.textContent = `${modeSelect.options[modeSelect.selectedIndex]?.text || currentPrefs.mode} • ${audioBadge}`;
   }
 
   async function loadStatus() {
@@ -184,6 +211,54 @@
     }
   }
 
+  async function toggleAudioLang(langCode) {
+    const cur = Array.isArray(currentPrefs.audio_langs) ? [...currentPrefs.audio_langs] : ["vi", "en", "zh-CN"];
+    let next;
+    if (cur.includes(langCode)) {
+      if (cur.length <= 1) {
+        appendErrorBubble("Cần giữ ít nhất 1 ngôn ngữ phát âm (hoặc tắt Tự động phát âm).");
+        return null;
+      }
+      next = cur.filter((c) => c !== langCode);
+    } else {
+      next = ["vi", "en", "zh-CN"].filter((c) => c === langCode || cur.includes(c));
+    }
+    return updatePrefs({ audio_langs: next });
+  }
+
+  function refreshCommandActionButtons(kb, prefs) {
+    kb.querySelectorAll(".inline-btn").forEach((b) => {
+      const kind = b.getAttribute("data-kind");
+      const rawVal = b.getAttribute("data-value");
+      let isActive = false;
+      if (kind === "auto_audio") {
+        isActive = Boolean(prefs.auto_audio) === (rawVal === "true");
+      } else if (kind === "audio_lang_toggle") {
+        const selected = Array.isArray(prefs.audio_langs) && prefs.audio_langs.includes(rawVal);
+        isActive = selected;
+        const cleanLabel = b.textContent.replace(/^(?:✅|⬜)\s*/, "");
+        b.textContent = (selected ? "✅ " : "⬜ ") + cleanLabel;
+        b.classList.toggle("active", selected);
+        return;
+      } else if (kind === "audio_langs") {
+        isActive = Array.isArray(prefs.audio_langs) && prefs.audio_langs.length === 3;
+      } else if (kind === "audio_voice") {
+        isActive = prefs.audio_voice === rawVal;
+      } else if (kind === "audio_rate") {
+        isActive = prefs.audio_rate === rawVal;
+      } else if (kind === "target_lang") {
+        isActive = prefs.target_lang === rawVal;
+      } else if (kind === "mode") {
+        isActive = prefs.mode === rawVal;
+      } else if (kind === "show_notes") {
+        isActive = Boolean(prefs.show_notes) === (rawVal === "true");
+      }
+      b.classList.toggle("active", isActive);
+      const clean = b.textContent.replace(/^✅\s*/, "");
+      b.textContent = isActive ? "✅ " + clean : clean;
+    });
+  }
+
   function appendCommandBubble(data) {
     const row = document.createElement("div");
     row.className = "msg-row in";
@@ -208,19 +283,19 @@
         const btn = document.createElement("button");
         btn.className = "inline-btn" + (act.active ? " active" : "");
         btn.textContent = act.label;
+        btn.setAttribute("data-kind", act.kind);
+        btn.setAttribute("data-value", Array.isArray(act.value) ? act.value.join(",") : String(act.value));
         btn.addEventListener("click", async () => {
-          const patch = {};
-          patch[act.kind] = act.value;
-          const updated = await updatePrefs(patch);
-          if (updated) {
-            kb.querySelectorAll(".inline-btn").forEach((b) => {
-              b.classList.remove("active");
-              b.textContent = b.textContent.replace(/^✅\s*/, "");
-            });
-            btn.classList.add("active");
-            if (!btn.textContent.startsWith("✅ ")) {
-              btn.textContent = "✅ " + btn.textContent;
-            }
+          let updated = null;
+          if (act.kind === "audio_lang_toggle") {
+            updated = await toggleAudioLang(act.value);
+          } else {
+            const patch = {};
+            patch[act.kind] = act.value;
+            updated = await updatePrefs(patch);
+          }
+          if (updated && updated.prefs) {
+            refreshCommandActionButtons(kb, updated.prefs);
           }
         });
         kb.appendChild(btn);
@@ -232,13 +307,40 @@
     scrollToBottom();
   }
 
-  function appendTranslationBubble(data) {
+  function appendSpeakBubble(data) {
     const row = document.createElement("div");
     row.className = "msg-row in";
-
+    const info = data.lang_info || { flag: "🔊", name: data.lang };
     const bubble = document.createElement("div");
     bubble.className = "bubble";
+    bubble.innerHTML = `
+      <span class="src-tag">🔊 Phát âm (${escapeHtml(info.flag)} ${escapeHtml(info.name)})</span>
+      <code class="orig-code">${escapeHtml(data.text)}</code>
+      <div class="bubble-meta"><span>${nowTime()}</span></div>
+    `;
+    row.appendChild(bubble);
 
+    const kb = document.createElement("div");
+    kb.className = "inline-keyboard";
+    if (data.audio_url) {
+      const btn = document.createElement("button");
+      btn.className = "inline-btn";
+      btn.textContent = `🔊 ${info.flag} Nghe lại`;
+      btn.addEventListener("click", () => {
+        playSingleAudio(data.audio_url, bubble, `${info.flag} ${info.name}`);
+      });
+      kb.appendChild(btn);
+    }
+    if (kb.children.length > 0) row.appendChild(kb);
+    messagesList.appendChild(row);
+    scrollToBottom();
+
+    if (data.audio_url) {
+      playSingleAudio(data.audio_url, bubble, `${info.flag} ${info.name}`);
+    }
+  }
+
+  function renderTranslationBubble(row, bubble, kb, data) {
     const srcInfo = data.source_info || { flag: "🌐", name: data.source_lang };
     let htmlParts = [
       `<span class="src-tag">${escapeHtml(srcInfo.flag)} Nguồn: ${escapeHtml(srcInfo.name)}</span>`,
@@ -305,12 +407,8 @@
 
     htmlParts.push(`<div class="bubble-meta"><span>${data.used_ai ? "🤖 AI" : "🌐 Free"}</span> • <span>${nowTime()}</span></div>`);
     bubble.innerHTML = htmlParts.join("");
-    row.appendChild(bubble);
 
-    // Inline buttons under bubble (like Telegram inline keyboard)
-    const kb = document.createElement("div");
-    kb.className = "inline-keyboard";
-
+    kb.innerHTML = "";
     audioButtons.forEach((btnInfo) => {
       const btn = document.createElement("button");
       btn.className = "inline-btn";
@@ -335,6 +433,48 @@
       kb.appendChild(copyBtn);
     }
 
+    [
+      ["normal", "⚡ Thường"],
+      ["grammar", "✨ Chuẩn"],
+      ["both", "🔄 Cả hai"],
+    ].forEach(([modeCode, modeLabel]) => {
+      const mBtn = document.createElement("button");
+      mBtn.className = "inline-btn" + (data.mode === modeCode ? " active" : "");
+      mBtn.textContent = (data.mode === modeCode ? "✅ " : "") + modeLabel;
+      mBtn.addEventListener("click", async () => {
+        if (data.mode === modeCode) return;
+        try {
+          const resp = await fetch("/api/chat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              message: data.original_text,
+              mode: modeCode,
+              session_id: sessionId,
+              suppress_auto_audio: true,
+            }),
+          });
+          if (!resp.ok) return;
+          const refreshed = await resp.json();
+          if (refreshed.type === "translation") {
+            renderTranslationBubble(row, bubble, kb, refreshed);
+          }
+        } catch (_) {}
+      });
+      kb.appendChild(mBtn);
+    });
+  }
+
+  function appendTranslationBubble(data) {
+    const row = document.createElement("div");
+    row.className = "msg-row in";
+    const bubble = document.createElement("div");
+    bubble.className = "bubble";
+    const kb = document.createElement("div");
+    kb.className = "inline-keyboard";
+
+    renderTranslationBubble(row, bubble, kb, data);
+    row.appendChild(bubble);
     if (kb.children.length > 0) {
       row.appendChild(kb);
     }
@@ -399,6 +539,9 @@
       if (data.type === "command") {
         appendCommandBubble(data);
         if (data.prefs) syncPrefsUI({ prefs: data.prefs });
+      } else if (data.type === "speak") {
+        appendSpeakBubble(data);
+        if (data.prefs) syncPrefsUI({ prefs: data.prefs });
       } else if (data.type === "translation") {
         appendTranslationBubble(data);
       }
@@ -426,6 +569,17 @@
   targetLangSelect.addEventListener("change", () => updatePrefs({ target_lang: targetLangSelect.value }));
   modeSelect.addEventListener("change", () => updatePrefs({ mode: modeSelect.value }));
   autoAudioToggle.addEventListener("change", () => updatePrefs({ auto_audio: autoAudioToggle.checked }));
+  if (audioVoiceSelect) {
+    audioVoiceSelect.addEventListener("change", () => updatePrefs({ audio_voice: audioVoiceSelect.value }));
+  }
+  if (audioRateSelect) {
+    audioRateSelect.addEventListener("change", () => updatePrefs({ audio_rate: audioRateSelect.value }));
+  }
+  if (audioLangPills) {
+    audioLangPills.querySelectorAll(".audio-pill").forEach((pill) => {
+      pill.addEventListener("click", () => toggleAudioLang(pill.getAttribute("data-lang")));
+    });
+  }
   if (showNotesToggle) {
     showNotesToggle.addEventListener("change", () => updatePrefs({ show_notes: showNotesToggle.checked }));
   }

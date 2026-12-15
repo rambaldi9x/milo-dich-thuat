@@ -2,6 +2,10 @@
 
 from src.language import (
     detect_language,
+    format_audio_langs_label,
+    normalize_audio_langs,
+    normalize_lang_code,
+    parse_audio_command_args,
     parse_translation_command_args,
     resolve_target_languages,
 )
@@ -53,3 +57,34 @@ def test_parse_translation_command_args():
     assert parse_translation_command_args("he go home") == (None, "he go home")
     assert parse_translation_command_args("vi") == ("vi", "")
     assert parse_translation_command_args("   ") == (None, "")
+
+
+def test_detect_language_ignores_urls():
+    assert detect_language("Xem giúp mình link https://example.com/english-article nhé") == "vi"
+
+
+def test_audio_language_normalization_and_command_args():
+    assert normalize_lang_code("zh") == "zh-CN"
+    assert normalize_lang_code("en-US") == "en"
+    assert normalize_lang_code("unknown") is None
+
+    assert normalize_audio_langs(["zh", "vi", "zh-CN"]) == ["vi", "zh-CN"]
+    assert normalize_audio_langs("en,zh") == ["en", "zh-CN"]
+    assert normalize_audio_langs("all") == ["vi", "en", "zh-CN"]
+    assert normalize_audio_langs("") == []
+
+    assert "Tất cả" in format_audio_langs_label(["vi", "en", "zh-CN"])
+    assert "Tiếng Anh" in format_audio_langs_label(["en"])
+
+    assert parse_audio_command_args("") == {}
+    assert parse_audio_command_args("en male slow") == {
+        "audio_langs": ["en"],
+        "audio_voice": "male",
+        "audio_rate": "slow",
+    }
+    assert parse_audio_command_args("off") == {"auto_audio": False}
+    assert parse_audio_command_args("vi,zh on") == {
+        "audio_langs": ["vi", "zh-CN"],
+        "auto_audio": True,
+    }
+    assert parse_audio_command_args("invalid_xyz") is None

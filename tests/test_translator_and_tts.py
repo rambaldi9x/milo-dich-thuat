@@ -22,7 +22,7 @@ from src.translator import (
     TranslatorService,
     _languagetool_fix_english,
 )
-from src.tts import TTSService
+from src.tts import TTSService, resolve_auto_audio_items
 
 
 def make_settings(tmp_path: Path, *, gemini_api_key: str = "") -> Settings:
@@ -115,7 +115,27 @@ def test_user_state_persistence_and_deterministic_caches(tmp_path: Path):
     assert prefs.auto_audio is True
     assert prefs.show_notes is True
 
-    store.update_prefs(1001, target_lang="zh-CN", mode="grammar", auto_audio=False, show_notes=False)
+    assert prefs.audio_langs == ["vi", "en", "zh-CN"]
+    assert prefs.audio_voice == "female"
+    assert prefs.audio_rate == "normal"
+
+    store.update_prefs(
+        1001,
+        target_lang="zh-CN",
+        mode="grammar",
+        auto_audio=False,
+        show_notes=False,
+        audio_langs=["en", "zh-CN"],
+        audio_voice="male",
+        audio_rate="slow",
+    )
+    pref_toggled, changed = store.toggle_audio_lang(1001, "zh-CN")
+    assert changed is True
+    assert pref_toggled.audio_langs == ["en"]
+    # Cannot disable the last remaining audio language
+    pref_blocked, changed_last = store.toggle_audio_lang(1001, "en")
+    assert changed_last is False
+    assert pref_blocked.audio_langs == ["en"]
     token_1 = store.register_audio_clip("en", "Hello world")
     token_2 = store.register_audio_clip("en", "Hello world")
     assert token_1 == token_2
@@ -134,6 +154,10 @@ def test_user_state_persistence_and_deterministic_caches(tmp_path: Path):
     assert prefs2.mode == "grammar"
     assert prefs2.auto_audio is False
     assert prefs2.show_notes is False
+    assert prefs2.audio_langs == ["en"]
+    assert prefs2.audio_voice == "male"
+    assert prefs2.audio_rate == "slow"
+    assert list((tmp_path / "data").glob("*.tmp")) == []
     assert reloaded.get_audio_clip(token_1) == ("en", "Hello world")
 
     reloaded_ctx = reloaded.get_message_context(msg_token)
@@ -293,7 +317,7 @@ async def test_tts_falls_back_to_gtts_and_caches_bytes():
 
     assert audio1 == b"MP3_BYTES"
     assert audio2 == b"MP3_BYTES"
-    mock_gtts.assert_awaited_once_with("Xin chào", "vi")
+    mock_gtts.assert_awaited_once_with("Xin chào", "vi", slow=False)
 
 
 def test_bot_application_builds_cleanly(tmp_path: Path):
@@ -644,3 +668,170 @@ async def test_user_scoped_message_context_and_parallel_auto_audio(tmp_path: Pat
         await bot.handle_text(upd_multi, ctx)
     assert mock_tts.await_count == 2
     assert upd_multi.message.reply_audio.await_count == 2
+
+
+def test_parse_ai_json_normalizes_language_keys_and_surrounding_prose(tmp_path: Path):
+    service = TranslatorService(make_settings(tmp_path))
+    raw = (
+        'Đây là kết quả:\n'
+        '{"corrected_source": "Xin chào.", "source_grammar_note": "Chuẩn.", '
+        '"targets": {"zh": {"text": "你好。", "pinyin": "Nǐ hǎo."}}}\n'
+        'Cảm ơn!'
+    )
+    parsed = service._parse_ai_json(raw, "xin chao", ["zh-CN"])
+    assert parsed is not None
+    assert parsed["targets"]["zh-CN"]["text"] == "你好。"
+    assert parsed["targets"]["zh-CN"]["pinyin"] == "Nǐ hǎo."
+
+
+@pytest.mark.asyncio
+async def test_gemini_stops_fast_on_auth_error_and_falls_back_to_openai(tmp_path: Path):
+    settings = Settings(
+        telegram_bot_token="123:TEST",
+        translation_provider="gemini",
+        gemini_api_key="AIzaInvalidKey",
+        gemini_model="gemini-3.1-flash-lite-preview",
+        openai_api_key="sk-real-test-key",
+        openai_base_url="https://api.openai.com/v1",
+        openai_model="gpt-4o-mini",
+        default_target_lang="auto",
+        default_mode="both",
+        default_auto_audio=True,
+        data_dir=tmp_path / "data",
+    )
+    service = TranslatorService(settings)
+
+    bad_resp = SimpleNamespace(status_code=400)
+    mock_client = SimpleNamespace(post=AsyncMock(return_value=bad_resp))
+    with (
+        patch.object(service, "_get_client", new=AsyncMock(return_value=mock_client)),
+        patch.object(service, "_call_openai", new=AsyncMock(return_value='{"ok": 1}')) as mock_openai,
+    ):
+        raw = await service._call_ai_raw("hello")
+
+    # Stops after first 400 response instead of trying all candidate models, then falls back to OpenAI
+    assert mock_client.post.await_count == 1
+    mock_openai.assert_awaited_once()
+    assert raw == '{"ok": 1}'
+
+
+@pytest.mark.asyncio
+async def test_tts_voice_gender_rate_and_audio_lang_filter():
+    tts = TTSService()
+    created_calls: list[tuple[str, str, str]] = []
+
+    class FakeCommunicate:
+        def __init__(self, *, text: str, voice: str, rate: str = "+0%") -> None:
+            created_calls.append((text, voice, rate))
+
+        async def stream(self):
+            yield {"type": "audio", "data": b"ID3_DATA"}
+
+    with patch("src.tts.edge_tts.Communicate", side_effect=FakeCommunicate):
+        a_female = await tts.synthesize("Hello", "en", voice_gender="female", rate="normal")
+        a_male_slow = await tts.synthesize("Hello", "en", voice_gender="male", rate="slow")
+        a_male_slow_cached = await tts.synthesize("Hello", "en", voice_gender="male", rate="slow")
+
+    assert a_female == b"ID3_DATA"
+    assert a_male_slow == b"ID3_DATA"
+    assert a_male_slow_cached == b"ID3_DATA"
+    assert created_calls == [
+        ("Hello", "en-US-JennyNeural", "+0%"),
+        ("Hello", "en-US-GuyNeural", "-20%"),
+    ]
+
+    # gTTS fallback receives slow=True when rate == 'slow'
+    with (
+        patch.object(tts, "_synthesize_edge_tts", new=AsyncMock(return_value=None)),
+        patch.object(tts, "_synthesize_gtts", new=AsyncMock(return_value=b"GTTS_SLOW")) as mock_gtts,
+    ):
+        res_slow = await tts.synthesize("Chậm lại", "vi", rate="slow")
+    assert res_slow == b"GTTS_SLOW"
+    mock_gtts.assert_awaited_once_with("Chậm lại", "vi", slow=True)
+
+    # resolve_auto_audio_items filters targets and falls back to corrected source when only source lang is enabled
+    assert resolve_auto_audio_items(
+        auto_audio=True,
+        audio_langs=["en"],
+        source_lang="vi",
+        original_text="Xin chào",
+        corrected_source=None,
+        mode="both",
+        target_spoken_items=[("en", "Hello."), ("zh-CN", "你好。")],
+    ) == [("en", "Hello.")]
+
+    assert resolve_auto_audio_items(
+        auto_audio=True,
+        audio_langs=["en"],
+        source_lang="en",
+        original_text="he go home",
+        corrected_source="He goes home.",
+        mode="both",
+        target_spoken_items=[("vi", "Anh ấy về nhà.")],
+    ) == [("en", "He goes home.")]
+
+
+@pytest.mark.asyncio
+async def test_bot_audio_lang_selection_callbacks_and_speak_command(tmp_path: Path):
+    settings = make_settings(tmp_path)
+    bot = MiloTranslatorBot(settings)
+    ctx = SimpleNamespace(args=[], bot=SimpleNamespace(id=999, username="milo_bot"))
+
+    # /audio with CLI args updates audio_langs, voice, and rate
+    ctx_args = SimpleNamespace(args=["en", "male", "slow"], bot=ctx.bot)
+    upd_audio, _ = make_bot_update("/audio en male slow", user_id=505)
+    await bot.cmd_audio(upd_audio, ctx_args)
+    prefs = bot.state.get_prefs(505)
+    assert prefs.audio_langs == ["en"]
+    assert prefs.audio_voice == "male"
+    assert prefs.audio_rate == "slow"
+    assert "Tiếng Anh" in upd_audio.message.reply_text.call_args.args[0]
+
+    # Toggle zh-CN on via inline callback -> ["en", "zh-CN"]
+    upd_toggle_zh, _ = make_bot_update(callback_data="toggle_audio_lang:zh-CN", user_id=505)
+    await bot.handle_callback(upd_toggle_zh, ctx)
+    assert bot.state.get_prefs(505).audio_langs == ["en", "zh-CN"]
+
+    # Toggle en off -> ["zh-CN"], then trying to toggle zh-CN off is blocked
+    upd_toggle_en, _ = make_bot_update(callback_data="toggle_audio_lang:en", user_id=505)
+    await bot.handle_callback(upd_toggle_en, ctx)
+    assert bot.state.get_prefs(505).audio_langs == ["zh-CN"]
+
+    upd_toggle_last, _ = make_bot_update(callback_data="toggle_audio_lang:zh-CN", user_id=505)
+    await bot.handle_callback(upd_toggle_last, ctx)
+    upd_toggle_last.callback_query.answer.assert_awaited_once()
+    assert upd_toggle_last.callback_query.answer.call_args.kwargs.get("show_alert") is True
+    assert bot.state.get_prefs(505).audio_langs == ["zh-CN"]
+
+    # Set voice=female, rate=normal, langs=en for translation filtering test
+    await bot.handle_callback(make_bot_update(callback_data="set_audio_voice:female", user_id=505)[0], ctx)
+    await bot.handle_callback(make_bot_update(callback_data="set_audio_rate:fast", user_id=505)[0], ctx)
+    await bot.handle_callback(make_bot_update(callback_data="set_audio_langs:all", user_id=505)[0], ctx)
+    assert bot.state.get_prefs(505).audio_langs == ["vi", "en", "zh-CN"]
+
+    # Restrict audio_langs to ["en"] -> translating VI -> (EN + ZH) sends ONLY EN audio
+    bot.state.update_prefs(505, audio_langs=["en"], audio_voice="male", audio_rate="slow")
+    multi_res = TranslationResult(
+        source_lang="vi",
+        original_text="Xin chào",
+        translations=[
+            TargetTranslation(target_lang="en", normal_text="Hello", grammar_text="Hello."),
+            TargetTranslation(target_lang="zh-CN", normal_text="你好", grammar_text="你好。"),
+        ],
+    )
+    upd_txt, _ = make_bot_update("Xin chào", user_id=505)
+    with (
+        patch.object(bot.translator, "translate", new=AsyncMock(return_value=multi_res)),
+        patch.object(bot.tts, "synthesize", new=AsyncMock(return_value=b"MP3_EN_ONLY")) as mock_tts,
+    ):
+        await bot.handle_text(upd_txt, ctx)
+    mock_tts.assert_awaited_once_with("Hello.", "en", voice_gender="male", rate="slow")
+    assert upd_txt.message.reply_audio.await_count == 1
+
+    # /speak command pronounces explicit language or replied message
+    upd_speak, _ = make_bot_update("/speak zh 你好世界", user_id=505)
+    ctx_speak = SimpleNamespace(args=["zh", "你好世界"], bot=ctx.bot)
+    with patch.object(bot.tts, "synthesize", new=AsyncMock(return_value=b"MP3_ZH_SPEAK")) as mock_speak_tts:
+        await bot.cmd_speak(upd_speak, ctx_speak)
+    mock_speak_tts.assert_awaited_once_with("你好世界", "zh-CN", voice_gender="male", rate="slow")
+    upd_speak.message.reply_audio.assert_awaited_once()

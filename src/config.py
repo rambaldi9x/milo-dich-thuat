@@ -55,6 +55,40 @@ TRANSLATION_MODES: dict[str, str] = {
     "both": "🔄 Cả hai chế độ",
 }
 
+AUDIO_LANG_ORDER: tuple[str, ...] = ("vi", "en", "zh-CN")
+
+AUDIO_VOICE_OPTIONS: dict[str, str] = {
+    "female": "👩 Giọng nữ",
+    "male": "👨 Giọng nam",
+}
+
+AUDIO_RATE_OPTIONS: dict[str, str] = {
+    "slow": "🐢 Chậm (0.8x)",
+    "normal": "▶️ Bình thường",
+    "fast": "🐇 Nhanh (1.15x)",
+}
+
+
+def parse_audio_langs_env(raw: str) -> tuple[str, ...]:
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() == "all":
+        return AUDIO_LANG_ORDER
+    alias_map = {
+        "vi": "vi",
+        "vn": "vi",
+        "en": "en",
+        "eng": "en",
+        "zh": "zh-CN",
+        "zh-cn": "zh-CN",
+        "cn": "zh-CN",
+    }
+    selected: list[str] = []
+    for part in cleaned.split(","):
+        mapped = alias_map.get(part.strip().lower())
+        if mapped and mapped in SUPPORTED_LANGUAGES and mapped not in selected:
+            selected.append(mapped)
+    return tuple(selected) if selected else AUDIO_LANG_ORDER
+
 
 def _resolve_webhook_url() -> str:
     explicit = os.getenv("TELEGRAM_WEBHOOK_URL", "").strip()
@@ -92,6 +126,9 @@ class Settings:
     default_mode: str
     default_auto_audio: bool
     data_dir: Path
+    default_audio_langs: tuple[str, ...] = AUDIO_LANG_ORDER
+    default_audio_voice: str = "female"
+    default_audio_rate: str = "normal"
     web_host: str = "127.0.0.1"
     web_port: int = 8765
     telegram_mode: str = "auto"
@@ -111,6 +148,14 @@ class Settings:
 
         auto_audio_raw = os.getenv("DEFAULT_AUTO_AUDIO", "true").strip().lower()
         default_auto_audio = auto_audio_raw in {"1", "true", "yes", "on"}
+
+        default_audio_langs = parse_audio_langs_env(os.getenv("DEFAULT_AUDIO_LANGS", "all"))
+        default_audio_voice = os.getenv("DEFAULT_AUDIO_VOICE", "female").strip().lower()
+        if default_audio_voice not in AUDIO_VOICE_OPTIONS:
+            default_audio_voice = "female"
+        default_audio_rate = os.getenv("DEFAULT_AUDIO_RATE", "normal").strip().lower()
+        if default_audio_rate not in AUDIO_RATE_OPTIONS:
+            default_audio_rate = "normal"
 
         explicit_host = os.getenv("WEB_HOST", "").strip()
         if explicit_host:
@@ -149,6 +194,9 @@ class Settings:
             default_mode=default_mode,
             default_auto_audio=default_auto_audio,
             data_dir=data_dir,
+            default_audio_langs=default_audio_langs,
+            default_audio_voice=default_audio_voice,
+            default_audio_rate=default_audio_rate,
             web_host=web_host,
             web_port=web_port,
             telegram_mode=telegram_mode,

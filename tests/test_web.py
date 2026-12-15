@@ -51,6 +51,9 @@ async def test_teleweb_index_health_and_prefs(tmp_path: Path):
         assert status_data["prefs"]["target_lang"] == "auto"
         assert status_data["prefs"]["mode"] == "both"
         assert status_data["prefs"]["auto_audio"] is True
+        assert status_data["prefs"]["audio_langs"] == ["vi", "en", "zh-CN"]
+        assert status_data["prefs"]["audio_voice"] == "female"
+        assert status_data["prefs"]["audio_rate"] == "normal"
 
         resp_prefs = await client.post(
             "/api/prefs",
@@ -60,6 +63,9 @@ async def test_teleweb_index_health_and_prefs(tmp_path: Path):
                 "mode": "grammar",
                 "auto_audio": False,
                 "show_notes": False,
+                "audio_langs": ["en", "zh"],
+                "audio_voice": "male",
+                "audio_rate": "slow",
             },
         )
         assert resp_prefs.status == 200
@@ -69,10 +75,17 @@ async def test_teleweb_index_health_and_prefs(tmp_path: Path):
             "mode": "grammar",
             "auto_audio": False,
             "show_notes": False,
+            "audio_langs": ["en", "zh-CN"],
+            "audio_voice": "male",
+            "audio_rate": "slow",
         }
 
         resp_bad = await client.post("/api/prefs", json={"target_lang": "invalid"})
         assert resp_bad.status == 400
+        resp_bad_audio = await client.post("/api/prefs", json={"audio_langs": []})
+        assert resp_bad_audio.status == 400
+        resp_bad_voice = await client.post("/api/prefs", json={"audio_voice": "robot"})
+        assert resp_bad_voice.status == 400
 
 
 @pytest.mark.asyncio
@@ -230,3 +243,66 @@ async def test_telegram_webhook_endpoint_security_and_dispatch(tmp_path: Path):
             assert r_ok.status == 200
             mock_de_json.assert_called_once()
             fake_tg_app.process_update.assert_awaited_once_with("FAKE_UPDATE")
+
+
+@pytest.mark.asyncio
+async def test_teleweb_audio_lang_selection_speak_and_tts_variants(tmp_path: Path):
+    teleweb = TeleWebApp(make_web_settings(tmp_path))
+    app = teleweb.build_aiohttp_app()
+
+    multi_result = TranslationResult(
+        source_lang="vi",
+        original_text="Xin chào",
+        translations=[
+            TargetTranslation(target_lang="en", normal_text="Hello", grammar_text="Hello."),
+            TargetTranslation(target_lang="zh-CN", normal_text="你好", grammar_text="你好。"),
+        ],
+    )
+
+    async with TestClient(TestServer(app)) as client:
+        # /audio en male slow updates session audio prefs via chat command
+        r_cmd = await client.post("/api/chat", json={"message": "/audio en male slow", "session_id": "aud1"})
+        assert r_cmd.status == 200
+        d_cmd = await r_cmd.json()
+        assert d_cmd["type"] == "command"
+        assert d_cmd["prefs"]["audio_langs"] == ["en"]
+        assert d_cmd["prefs"]["audio_voice"] == "male"
+        assert d_cmd["prefs"]["audio_rate"] == "slow"
+
+        # Translation with audio_langs=['en'] only includes EN in auto_audio_urls, with voice/rate params
+        with patch.object(teleweb.translator, "translate", new=AsyncMock(return_value=multi_result)):
+            r_tr = await client.post("/api/chat", json={"message": "Xin chào", "session_id": "aud1"})
+            assert r_tr.status == 200
+            d_tr = await r_tr.json()
+            assert len(d_tr["translations"]) == 2
+            en_url = d_tr["translations"][0]["audio_url"]
+            assert "voice=male" in en_url and "rate=slow" in en_url
+            assert d_tr["auto_audio_urls"] == [en_url]
+
+        # /api/audio/{token}?voice=male&rate=slow forwards voice & rate and caches separately
+        with patch.object(teleweb.tts, "synthesize", new=AsyncMock(return_value=b"ID3_MALE_SLOW")) as mock_tts:
+            r_aud = await client.get(en_url)
+            assert r_aud.status == 200
+            assert await r_aud.read() == b"ID3_MALE_SLOW"
+            r_aud_cached = await client.get(en_url)
+            assert r_aud_cached.status == 200
+            mock_tts.assert_awaited_once_with("Hello.", "en", voice_gender="male", rate="slow")
+
+        # /speak zh command returns speak bubble payload
+        r_spk = await client.post("/api/chat", json={"message": "/speak zh 你好世界", "session_id": "aud1"})
+        assert r_spk.status == 200
+        d_spk = await r_spk.json()
+        assert d_spk["type"] == "speak"
+        assert d_spk["lang"] == "zh-CN"
+        assert d_spk["text"] == "你好世界"
+        assert "voice=male" in d_spk["audio_url"]
+
+        # /api/tts with explicit voice & rate
+        with patch.object(teleweb.tts, "synthesize", new=AsyncMock(return_value=b"ID3_DIRECT")) as mock_direct:
+            r_direct = await client.post(
+                "/api/tts",
+                json={"text": "Good morning", "lang": "en", "voice": "male", "rate": "fast"},
+            )
+            assert r_direct.status == 200
+            assert await r_direct.read() == b"ID3_DIRECT"
+            mock_direct.assert_awaited_once_with("Good morning", "en", voice_gender="male", rate="fast")

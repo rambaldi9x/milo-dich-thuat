@@ -250,6 +250,42 @@ html, body {
   color: var(--text-secondary);
 }
 
+.audio-lang-pills {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.audio-pill {
+  flex: 1;
+  padding: 6px 8px;
+  border-radius: 9px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.audio-pill:hover {
+  border-color: var(--accent);
+}
+
+.audio-pill.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.audio-select-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 4px;
+}
+
 .switch {
   position: relative;
   display: inline-block;

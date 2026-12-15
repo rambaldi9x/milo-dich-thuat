@@ -15,7 +15,7 @@ import httpx
 from deep_translator import GoogleTranslator
 
 from src.config import SUPPORTED_LANGUAGES, Settings
-from src.language import detect_language
+from src.language import detect_language, normalize_lang_code
 
 logger = logging.getLogger(__name__)
 
@@ -180,6 +180,11 @@ class TranslatorService:
         bypass_cache: bool = False,
     ) -> TranslationResult:
         cleaned = text.strip()
+        if not cleaned or not target_langs:
+            return TranslationResult(source_lang=source_lang, original_text=cleaned)
+        if len(cleaned) > 4000:
+            cleaned = cleaned[:4000].rstrip()
+
         if not bypass_cache:
             cached = self._get_cached_result(cleaned, source_lang, target_langs, mode)
             if cached is not None:
@@ -452,10 +457,48 @@ class TranslatorService:
 
     async def _call_ai_raw(self, prompt: str) -> str | None:
         provider = self._settings.translation_provider
-        if provider == "gemini" or (provider not in {"openai", "free", "none"} and self._settings.gemini_api_key):
-            return await self._call_gemini(prompt)
-        if provider == "openai" or self._settings.openai_api_key:
+        if provider in {"free", "none"}:
+            return None
+
+        has_gemini = self._settings.has_real_gemini_key()
+        has_openai = self._settings.has_real_openai_key()
+
+        if provider == "openai":
+            if has_openai:
+                out = await self._call_openai(prompt)
+                if out:
+                    return out
+            if has_gemini:
+                return await self._call_gemini(prompt)
+            return None
+
+        if has_gemini:
+            out = await self._call_gemini(prompt)
+            if out:
+                return out
+        if has_openai:
             return await self._call_openai(prompt)
+        return None
+
+    @staticmethod
+    def _parse_json_dict(raw: str) -> dict | None:
+        cleaned = _CODE_FENCE_RE.sub("", raw.strip()).strip()
+        for candidate in (cleaned,):
+            try:
+                parsed = json.loads(candidate)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            try:
+                parsed = json.loads(cleaned[start : end + 1])
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
         return None
 
     async def _translate_literal_with_ai(
@@ -475,12 +518,8 @@ class TranslatorService:
         raw = await self._call_ai_raw(prompt)
         if not raw:
             return None
-        cleaned = _CODE_FENCE_RE.sub("", raw.strip()).strip()
-        try:
-            parsed = json.loads(cleaned)
-        except json.JSONDecodeError:
-            return None
-        if isinstance(parsed, dict) and parsed.get("translation"):
+        parsed = self._parse_json_dict(raw)
+        if parsed and parsed.get("translation"):
             return str(parsed["translation"]).strip()
         return None
 
@@ -573,6 +612,9 @@ class TranslatorService:
             )
             try:
                 resp = await client.post(url, headers=headers, json=payload, timeout=timeout)
+                if resp.status_code in {400, 401, 403}:
+                    logger.warning("Gemini API auth/request error (%s, HTTP %s) — skipping fallback models.", model, resp.status_code)
+                    break
                 resp.raise_for_status()
                 data = resp.json()
                 candidates = data.get("candidates") or []
@@ -612,13 +654,8 @@ class TranslatorService:
         if not raw:
             return None
 
-        cleaned = _CODE_FENCE_RE.sub("", raw.strip()).strip()
-        try:
-            parsed = json.loads(cleaned)
-        except json.JSONDecodeError:
-            return None
-
-        if not isinstance(parsed, dict):
+        parsed = self._parse_json_dict(raw)
+        if not parsed:
             return None
         transcript = str(parsed.get("transcript") or "").strip()
         if not transcript:
@@ -666,23 +703,27 @@ class TranslatorService:
         original_text: str,
         target_langs: list[str],
     ) -> dict | None:
-        cleaned = _CODE_FENCE_RE.sub("", raw_json.strip()).strip()
-        try:
-            parsed = json.loads(cleaned)
-        except json.JSONDecodeError:
-            logger.warning("Failed to parse AI JSON response: %s", cleaned[:200])
-            return None
-
-        if not isinstance(parsed, dict):
+        parsed = self._parse_json_dict(raw_json)
+        if not parsed:
+            logger.warning("Failed to parse AI JSON response: %s", raw_json.strip()[:200])
             return None
 
         targets_raw = parsed.get("targets")
         if not isinstance(targets_raw, dict):
             return None
 
+        canonical_targets_raw: dict[str, object] = {}
+        for raw_key, val in targets_raw.items():
+            if raw_key in target_langs:
+                canonical_targets_raw[raw_key] = val
+            else:
+                norm_key = normalize_lang_code(str(raw_key))
+                if norm_key and norm_key not in canonical_targets_raw:
+                    canonical_targets_raw[norm_key] = val
+
         normalized_targets: dict[str, dict[str, str | None]] = {}
         for lang in target_langs:
-            item = targets_raw.get(lang)
+            item = canonical_targets_raw.get(lang)
             if isinstance(item, dict) and item.get("text"):
                 normalized_targets[lang] = {
                     "normal_text": str(item["normal_text"]).strip() if item.get("normal_text") else None,

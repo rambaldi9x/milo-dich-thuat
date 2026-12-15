@@ -66,6 +66,31 @@
           </label>
         </div>
 
+        <label class="field-label">Ngôn ngữ phát âm</label>
+        <div class="audio-lang-pills" id="audioLangPills">
+          <button type="button" class="audio-pill active" data-lang="vi">🇻🇳 Việt</button>
+          <button type="button" class="audio-pill active" data-lang="en">🇺🇸 Anh</button>
+          <button type="button" class="audio-pill active" data-lang="zh-CN">🇨🇳 Trung</button>
+        </div>
+
+        <div class="audio-select-grid">
+          <div>
+            <label class="field-label" for="audioVoiceSelect">Giọng đọc</label>
+            <select id="audioVoiceSelect" class="tg-select">
+              <option value="female">👩 Giọng nữ</option>
+              <option value="male">👨 Giọng nam</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="audioRateSelect">Tốc độ</label>
+            <select id="audioRateSelect" class="tg-select">
+              <option value="slow">🐢 Chậm (0.8x)</option>
+              <option value="normal" selected>▶️ Bình thường</option>
+              <option value="fast">🐇 Nhanh (1.15x)</option>
+            </select>
+          </div>
+        </div>
+
         <div class="toggle-row">
           <div>
             <div class="toggle-title">📝 Giải thích ngữ pháp</div>
@@ -127,7 +152,7 @@
       <div class="quick-keyboard">
         <button class="kb-btn" data-command="/lang">🌐 Đổi ngôn ngữ</button>
         <button class="kb-btn" data-command="/mode">⚙️ Chế độ dịch</button>
-        <button class="kb-btn" data-command="/audio">🔊 Âm thanh</button>
+        <button class="kb-btn" data-command="/audio">🔊 Phát âm</button>
         <button class="kb-btn" data-command="/help">❓ Hướng dẫn</button>
       </div>
 

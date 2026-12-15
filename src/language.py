@@ -2,24 +2,34 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import difflib
 import html
 import re
+
+from src.config import AUDIO_LANG_ORDER, SUPPORTED_LANGUAGES
 
 LANG_ALIAS_MAP: dict[str, str] = {
     "vi": "vi",
     "vn": "vi",
     "viet": "vi",
+    "vi-vn": "vi",
     "en": "en",
     "eng": "en",
     "anh": "en",
+    "en-us": "en",
+    "en-gb": "en",
     "zh": "zh-CN",
     "zh-cn": "zh-CN",
+    "zh_cn": "zh-CN",
+    "zh-hans": "zh-CN",
     "cn": "zh-CN",
     "trung": "zh-CN",
     "all": "all",
     "auto": "auto",
 }
+
+_URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 
 # Vietnamese-specific Unicode diacritics (vowels with tone marks / horn / breve / circumflex / đ)
 _VI_CHAR_RE = re.compile(
@@ -49,7 +59,7 @@ _UNACCENTED_VI_WORDS = {
 
 def detect_language(text: str) -> str:
     """Detect whether text is primarily Vietnamese ('vi'), Chinese ('zh-CN'), or English ('en')."""
-    cleaned = text.strip()
+    cleaned = _URL_RE.sub(" ", text).strip()
     if not cleaned:
         return "vi"
 
@@ -71,6 +81,88 @@ def detect_language(text: str) -> str:
             return "vi"
 
     return "en"
+
+
+def normalize_lang_code(raw: str | None) -> str | None:
+    """Map language alias (e.g. 'zh', 'vn', 'en-US') to canonical SUPPORTED_LANGUAGES key."""
+    if not raw:
+        return None
+    mapped = LANG_ALIAS_MAP.get(raw.strip().lower())
+    if mapped in SUPPORTED_LANGUAGES:
+        return mapped
+    return None
+
+
+def normalize_audio_langs(raw: Iterable[str] | str | None) -> list[str]:
+    """Validate and normalize a selection of pronunciation languages in canonical order."""
+    if raw is None:
+        return list(AUDIO_LANG_ORDER)
+
+    tokens: list[str]
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return []
+        if cleaned.lower() in {"all", "tatca", "auto"}:
+            return list(AUDIO_LANG_ORDER)
+        tokens = [p.strip() for p in re.split(r"[\s,;+|]+", cleaned) if p.strip()]
+    else:
+        tokens = [str(item).strip() for item in raw if str(item).strip()]
+
+    selected_set: set[str] = set()
+    for token in tokens:
+        if token.lower() in {"all", "tatca"}:
+            return list(AUDIO_LANG_ORDER)
+        code = normalize_lang_code(token)
+        if code:
+            selected_set.add(code)
+
+    return [code for code in AUDIO_LANG_ORDER if code in selected_set]
+
+
+def format_audio_langs_label(audio_langs: list[str]) -> str:
+    """Format selected pronunciation languages as a readable Vietnamese label."""
+    normalized = normalize_audio_langs(audio_langs) or list(AUDIO_LANG_ORDER)
+    if len(normalized) == len(AUDIO_LANG_ORDER):
+        return "🌍 Tất cả (Việt + Anh + Trung)"
+    return " • ".join(
+        f"{SUPPORTED_LANGUAGES[code]['flag']} {SUPPORTED_LANGUAGES[code]['name']}"
+        for code in normalized
+    )
+
+
+def parse_audio_command_args(raw_arg: str) -> dict[str, object] | None:
+    """Parse /audio arguments like 'on', 'off', 'en', 'vi,zh', 'male', 'slow' into preference updates."""
+    cleaned = raw_arg.strip()
+    if not cleaned:
+        return {}
+
+    updates: dict[str, object] = {}
+    lang_tokens: list[str] = []
+    tokens = [tok.strip().lower() for tok in re.split(r"[\s,;+|]+", cleaned) if tok.strip()]
+    for tok in tokens:
+        if tok in {"on", "true", "bat", "bật"}:
+            updates["auto_audio"] = True
+        elif tok in {"off", "false", "tat", "tắt"}:
+            updates["auto_audio"] = False
+        elif tok in {"female", "nu", "nữ"}:
+            updates["audio_voice"] = "female"
+        elif tok in {"male", "nam"}:
+            updates["audio_voice"] = "male"
+        elif tok in {"slow", "cham", "chậm"}:
+            updates["audio_rate"] = "slow"
+        elif tok in {"normal", "chuan", "chuẩn"}:
+            updates["audio_rate"] = "normal"
+        elif tok in {"fast", "nhanh"}:
+            updates["audio_rate"] = "fast"
+        elif tok in {"all", "tatca"} or normalize_lang_code(tok):
+            lang_tokens.append(tok)
+        else:
+            return None
+
+    if lang_tokens:
+        updates["audio_langs"] = normalize_audio_langs(lang_tokens)
+    return updates
 
 
 def resolve_target_languages(source_lang: str, target_option: str) -> list[str]:

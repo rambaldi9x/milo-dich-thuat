@@ -30,16 +30,26 @@ from telegram.ext import (
     filters,
 )
 
-from src.config import SUPPORTED_LANGUAGES, TARGET_OPTIONS, TRANSLATION_MODES, Settings
+from src.config import (
+    AUDIO_LANG_ORDER,
+    AUDIO_RATE_OPTIONS,
+    AUDIO_VOICE_OPTIONS,
+    SUPPORTED_LANGUAGES,
+    TARGET_OPTIONS,
+    TRANSLATION_MODES,
+    Settings,
+)
 from src.language import (
     detect_language,
+    format_audio_langs_label,
     format_strike_diff_html,
+    parse_audio_command_args,
     parse_translation_command_args,
     resolve_target_languages,
 )
 from src.state import UserPreferences, UserStateStore
 from src.translator import TranslationResult, TranslatorService
-from src.tts import TTSService
+from src.tts import TTSService, resolve_auto_audio_items
 
 logger = logging.getLogger(__name__)
 
@@ -52,9 +62,10 @@ BOT_COMMANDS = [
     BotCommand("start", "Bắt đầu & xem cài đặt"),
     BotCommand("dich", "Dịch nhanh câu hoặc tin nhắn trả lời"),
     BotCommand("fix", "Sửa lỗi ngữ pháp & dịch chuẩn"),
+    BotCommand("speak", "Phát âm trực tiếp câu hoặc tin nhắn trả lời"),
     BotCommand("lang", "Chọn ngôn ngữ đích (Việt / Anh / Trung)"),
     BotCommand("mode", "Chọn chế độ (Thông thường / Chuẩn ngữ pháp / Cả hai)"),
-    BotCommand("audio", "Bật hoặc tắt tự động gửi âm thanh"),
+    BotCommand("audio", "Chọn ngôn ngữ phát âm, giọng đọc & tốc độ"),
     BotCommand("status", "Xem cấu hình hiện tại"),
     BotCommand("help", "Hướng dẫn sử dụng"),
 ]
@@ -141,16 +152,75 @@ def build_mode_keyboard(current: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def build_audio_keyboard(auto_audio: bool) -> InlineKeyboardMarkup:
+def build_audio_keyboard(prefs: UserPreferences | bool) -> InlineKeyboardMarkup:
+    if isinstance(prefs, bool):
+        auto_audio = prefs
+        audio_langs = list(AUDIO_LANG_ORDER)
+        audio_voice = "female"
+        audio_rate = "normal"
+    else:
+        auto_audio = prefs.auto_audio
+        audio_langs = prefs.audio_langs
+        audio_voice = prefs.audio_voice
+        audio_rate = prefs.audio_rate
+
     on_prefix = "✅ " if auto_audio else ""
     off_prefix = "✅ " if not auto_audio else ""
+
+    lang_buttons = [
+        InlineKeyboardButton(
+            f"{'✅ ' if code in audio_langs else '⬜ '}{SUPPORTED_LANGUAGES[code]['flag']} {SUPPORTED_LANGUAGES[code]['name']}",
+            callback_data=f"toggle_audio_lang:{code}",
+        )
+        for code in AUDIO_LANG_ORDER
+    ]
+    all_selected = len(audio_langs) == len(AUDIO_LANG_ORDER)
+    voice_buttons = [
+        InlineKeyboardButton(
+            ("✅ " if audio_voice == code else "") + label,
+            callback_data=f"set_audio_voice:{code}",
+        )
+        for code, label in AUDIO_VOICE_OPTIONS.items()
+    ]
+    rate_buttons = [
+        InlineKeyboardButton(
+            ("✅ " if audio_rate == code else "") + short_label,
+            callback_data=f"set_audio_rate:{code}",
+        )
+        for code, short_label in (("slow", "🐢 Chậm"), ("normal", "▶️ Chuẩn"), ("fast", "🐇 Nhanh"))
+    ]
+
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(f"{on_prefix}🔊 Bật tự động phát âm", callback_data="set_audio:on"),
-                InlineKeyboardButton(f"{off_prefix}🔇 Tắt (chỉ bấm nút)", callback_data="set_audio:off"),
-            ]
+                InlineKeyboardButton(f"{on_prefix}🔊 Tự động phát", callback_data="set_audio:on"),
+                InlineKeyboardButton(f"{off_prefix}🔇 Tắt tự động", callback_data="set_audio:off"),
+            ],
+            lang_buttons,
+            [
+                InlineKeyboardButton(
+                    ("✅ " if all_selected else "") + "🌍 Chọn tất cả ngôn ngữ phát âm",
+                    callback_data="set_audio_langs:all",
+                )
+            ],
+            voice_buttons,
+            rate_buttons,
         ]
+    )
+
+
+def format_audio_settings_message(prefs: UserPreferences) -> str:
+    auto_txt = "🔊 Bật (tự động gửi audio theo ngôn ngữ đã chọn)" if prefs.auto_audio else "🔇 Tắt (chỉ phát khi bấm nút 🔊)"
+    langs_txt = format_audio_langs_label(prefs.audio_langs)
+    voice_txt = AUDIO_VOICE_OPTIONS.get(prefs.audio_voice, prefs.audio_voice)
+    rate_txt = AUDIO_RATE_OPTIONS.get(prefs.audio_rate, prefs.audio_rate)
+    return (
+        "🔊 <b>Cài đặt phát âm thanh:</b>\n"
+        f"• <b>Tự động phát:</b> {_escape(auto_txt)}\n"
+        f"• <b>Ngôn ngữ phát âm:</b> {_escape(langs_txt)}\n"
+        f"• <b>Giọng đọc:</b> {_escape(voice_txt)}\n"
+        f"• <b>Tốc độ:</b> {_escape(rate_txt)}\n\n"
+        "<i>Bấm vào từng ngôn ngữ bên dưới để bật/tắt phát âm riêng cho ngôn ngữ đó.</i>"
     )
 
 
@@ -158,12 +228,17 @@ def format_status_summary(prefs: UserPreferences, has_ai: bool) -> str:
     lang_label = TARGET_OPTIONS.get(prefs.target_lang, prefs.target_lang)
     mode_label = TRANSLATION_MODES.get(prefs.mode, prefs.mode)
     audio_label = "🔊 Bật (tự động gửi audio)" if prefs.auto_audio else "🔇 Tắt (bấm nút để nghe)"
+    audio_langs_label = format_audio_langs_label(prefs.audio_langs)
+    voice_label = AUDIO_VOICE_OPTIONS.get(prefs.audio_voice, prefs.audio_voice)
+    rate_label = AUDIO_RATE_OPTIONS.get(prefs.audio_rate, prefs.audio_rate)
     notes_label = "📝 Hiện giải thích ngữ pháp" if prefs.show_notes else "🙈 Ẩn giải thích ngữ pháp"
     engine_label = "🤖 AI chuẩn ngữ pháp" if has_ai else "🌐 Miễn phí (Google + LanguageTool EN)"
     return (
         f"• <b>Ngôn ngữ đích:</b> {_escape(lang_label)}\n"
         f"• <b>Chế độ dịch:</b> {_escape(mode_label)}\n"
-        f"• <b>Âm thanh:</b> {_escape(audio_label)}\n"
+        f"• <b>Tự động phát âm:</b> {_escape(audio_label)}\n"
+        f"• <b>Ngôn ngữ phát âm:</b> {_escape(audio_langs_label)}\n"
+        f"• <b>Giọng &amp; tốc độ đọc:</b> {_escape(voice_label)} • {_escape(rate_label)}\n"
         f"• <b>Giải thích:</b> {_escape(notes_label)}\n"
         f"• <b>Bộ máy ngữ pháp:</b> {_escape(engine_label)}"
     )
@@ -229,12 +304,17 @@ class MiloTranslatorBot:
         app.add_handler(CommandHandler("status", self.cmd_status))
         app.add_handler(CommandHandler(["dich", "translate"], self.cmd_dich))
         app.add_handler(CommandHandler(["fix", "grammar"], self.cmd_fix))
+        app.add_handler(CommandHandler(["speak", "doc"], self.cmd_speak))
 
         app.add_handler(CallbackQueryHandler(self.handle_callback))
         app.add_handler(InlineQueryHandler(self.handle_inline_query))
         app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, self.handle_voice))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_text))
+        app.add_error_handler(self.handle_error)
         return app
+
+    async def handle_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        logger.exception("Unhandled Telegram update error: %s", getattr(context, "error", None))
 
     async def register_commands(self, app: Application) -> None:
         """Register slash command menu for Telegram clients (including web.telegram.org)."""
@@ -254,7 +334,7 @@ class MiloTranslatorBot:
             "<b>Các tính năng chính:</b>\n"
             "1️⃣ <b>Dịch thông thường:</b> Nhanh, sát nghĩa gốc.\n"
             "2️⃣ <b>Dịch chuẩn ngữ pháp:</b> Sửa lỗi câu gốc (gạch lỗi sai & chuẩn hóa) + dịch tự nhiên.\n"
-            "3️⃣ <b>Âm thanh & Giọng nói:</b> Phát âm MP3 từng bản dịch & nhận tin nhắn thoại (Voice).\n"
+            "3️⃣ <b>Âm thanh &amp; Giọng nói:</b> Chọn ngôn ngữ phát âm, giọng nam/nữ, tốc độ đọc &amp; nhận tin nhắn thoại (Voice).\n"
             f"4️⃣ <b>Dùng mọi nơi (Inline):</b> Gõ <code>@{bot_uname} câu cần dịch</code> ngay trong chat khác.\n\n"
             "<b>Cài đặt hiện tại của bạn:</b>\n"
             f"{format_status_summary(prefs, self.settings.has_ai_provider())}\n\n"
@@ -275,9 +355,10 @@ class MiloTranslatorBot:
             "• Nhắn văn bản hoặc gửi <b>tin nhắn thoại (Voice)</b> (Việt / Anh / Trung) để dịch tự động.\n"
             "• <code>/dich [vi|en|zh] &lt;câu&gt;</code> — Dịch nhanh (hoặc Reply vào 1 tin nhắn rồi gõ <code>/dich</code>).\n"
             "• <code>/fix &lt;câu&gt;</code> — Sửa lỗi ngữ pháp & dịch chuẩn (hoặc Reply rồi gõ <code>/fix</code>).\n"
+            "• <code>/speak [vi|en|zh] &lt;câu&gt;</code> — Phát âm trực tiếp bằng Việt / Anh / Trung (hoặc Reply rồi gõ <code>/speak</code>).\n"
             "• <code>/lang</code> — Chọn ngôn ngữ đích (Tự động, Việt, Anh, Trung, Tất cả).\n"
             "• <code>/mode</code> — Chọn chế độ: ⚡ Thông thường / ✨ Chuẩn ngữ pháp / 🔄 Cả hai.\n"
-            "• <code>/audio</code> — Bật/tắt tự động gửi file âm thanh phát âm.\n"
+            "• <code>/audio</code> — Chọn ngôn ngữ phát âm, giọng đọc (Nam/Nữ), tốc độ & bật/tắt tự động phát.\n"
             "• <code>/status</code> — Xem cài đặt hiện tại.\n"
             f"• <b>Inline Mode:</b> Gõ <code>@{bot_uname} nội dung</code> ở bất kỳ cuộc trò chuyện nào.\n\n"
             "💡 Chạm vào khung <code>code</code> để sao chép nhanh bản dịch, hoặc dùng các nút bên dưới tin nhắn để đổi chế độ & nghe phát âm."
@@ -311,12 +392,62 @@ class MiloTranslatorBot:
     async def cmd_audio(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.effective_user or not update.message:
             return
-        prefs = self.state.get_prefs(update.effective_user.id)
+        user_id = update.effective_user.id
+        args = list(getattr(context, "args", None) or [])
+        if args:
+            parsed = parse_audio_command_args(" ".join(args))
+            if parsed is None:
+                await update.message.reply_text(
+                    "⚠️ Tham số <code>/audio</code> chưa hợp lệ. Ví dụ: "
+                    "<code>/audio en</code>, <code>/audio vi,zh</code>, <code>/audio male slow</code>, "
+                    "<code>/audio all</code>, <code>/audio on</code> hoặc <code>/audio off</code>.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            if parsed:
+                self.state.update_prefs(
+                    user_id,
+                    auto_audio=parsed.get("auto_audio"),  # type: ignore[arg-type]
+                    audio_langs=parsed.get("audio_langs"),  # type: ignore[arg-type]
+                    audio_voice=parsed.get("audio_voice"),  # type: ignore[arg-type]
+                    audio_rate=parsed.get("audio_rate"),  # type: ignore[arg-type]
+                )
+
+        prefs = self.state.get_prefs(user_id)
         await update.message.reply_text(
-            "🔊 <b>Cài đặt âm thanh phát âm:</b>",
+            format_audio_settings_message(prefs),
             parse_mode=ParseMode.HTML,
-            reply_markup=build_audio_keyboard(prefs.auto_audio),
+            reply_markup=build_audio_keyboard(prefs),
         )
+
+    async def cmd_speak(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_user or not update.message:
+            return
+        args = list(getattr(context, "args", None) or [])
+        target_override, text = parse_translation_command_args(" ".join(args))
+        if not text:
+            replied = getattr(update.message, "reply_to_message", None)
+            if replied:
+                text = str(getattr(replied, "text", None) or getattr(replied, "caption", None) or "").strip()
+
+        if not text:
+            await update.message.reply_text(
+                "👉 Hãy nhập nội dung sau <code>/speak</code> (ví dụ: <code>/speak en Good morning</code> "
+                "hoặc <code>/speak zh 你好</code>) hoặc Reply vào một tin nhắn rồi gõ <code>/speak</code>.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        lang_code = target_override if target_override in SUPPORTED_LANGUAGES else detect_language(text)
+        prefs = self.state.get_prefs(update.effective_user.id)
+        sent = await self._send_tts_audio(
+            update.message,
+            lang_code,
+            text,
+            prefs=prefs,
+        )
+        if not sent:
+            await update.message.reply_text("⚠️ Không thể tạo âm thanh phát âm lúc này. Vui lòng thử lại sau!")
 
     async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.effective_user or not update.message:
@@ -424,8 +555,62 @@ class MiloTranslatorBot:
             await query.answer(status_txt)
             await self._safe_edit_query_message(
                 query,
-                f"🔊 <b>Cài đặt âm thanh:</b> {_escape(status_txt)}",
-                reply_markup=build_audio_keyboard(prefs.auto_audio),
+                format_audio_settings_message(prefs),
+                reply_markup=build_audio_keyboard(prefs),
+            )
+            return
+
+        if data.startswith("toggle_audio_lang:"):
+            lang_code = data.split(":", 1)[1]
+            prefs, changed = self.state.toggle_audio_lang(user_id, lang_code)
+            if not changed:
+                await query.answer("⚠️ Cần giữ ít nhất 1 ngôn ngữ phát âm!", show_alert=True)
+                return
+            info = SUPPORTED_LANGUAGES[lang_code]
+            state_txt = "Bật" if lang_code in prefs.audio_langs else "Tắt"
+            await query.answer(f"{state_txt} phát âm {info['name']}")
+            await self._safe_edit_query_message(
+                query,
+                format_audio_settings_message(prefs),
+                reply_markup=build_audio_keyboard(prefs),
+            )
+            return
+
+        if data == "set_audio_langs:all":
+            prefs = self.state.update_prefs(user_id, audio_langs=list(AUDIO_LANG_ORDER))
+            await query.answer("🌍 Đã chọn phát âm tất cả 3 ngôn ngữ!")
+            await self._safe_edit_query_message(
+                query,
+                format_audio_settings_message(prefs),
+                reply_markup=build_audio_keyboard(prefs),
+            )
+            return
+
+        if data.startswith("set_audio_voice:"):
+            voice_code = data.split(":", 1)[1]
+            if voice_code not in AUDIO_VOICE_OPTIONS:
+                await query.answer("Giọng đọc không hợp lệ.", show_alert=True)
+                return
+            prefs = self.state.update_prefs(user_id, audio_voice=voice_code)
+            await query.answer(f"Đã chọn {AUDIO_VOICE_OPTIONS[prefs.audio_voice]}")
+            await self._safe_edit_query_message(
+                query,
+                format_audio_settings_message(prefs),
+                reply_markup=build_audio_keyboard(prefs),
+            )
+            return
+
+        if data.startswith("set_audio_rate:"):
+            rate_code = data.split(":", 1)[1]
+            if rate_code not in AUDIO_RATE_OPTIONS:
+                await query.answer("Tốc độ không hợp lệ.", show_alert=True)
+                return
+            prefs = self.state.update_prefs(user_id, audio_rate=rate_code)
+            await query.answer(f"Đã chọn tốc độ: {AUDIO_RATE_OPTIONS[prefs.audio_rate]}")
+            await self._safe_edit_query_message(
+                query,
+                format_audio_settings_message(prefs),
+                reply_markup=build_audio_keyboard(prefs),
             )
             return
 
@@ -437,9 +622,10 @@ class MiloTranslatorBot:
                 return
 
             lang_code, text_to_speak = clip
+            prefs = self.state.get_prefs(user_id)
             await query.answer("🔊 Đang tạo âm thanh...")
             if query.message:
-                await self._send_tts_audio(query.message, lang_code, text_to_speak)
+                await self._send_tts_audio(query.message, lang_code, text_to_speak, prefs=prefs)
             return
 
         if data.startswith("msg_mode:") or data.startswith("msg_notes:"):
@@ -895,18 +1081,51 @@ class MiloTranslatorBot:
             reply_markup=reply_markup,
         )
 
-        if prefs.auto_audio and audio_items:
-            if len(audio_items) > 1:
+        auto_audio_items = resolve_auto_audio_items(
+            auto_audio=prefs.auto_audio,
+            audio_langs=prefs.audio_langs,
+            source_lang=result.source_lang,
+            original_text=result.original_text,
+            corrected_source=result.corrected_source,
+            mode=effective_mode,
+            target_spoken_items=audio_items,
+        )
+        if auto_audio_items:
+            if len(auto_audio_items) > 1:
                 synthesized = await asyncio.gather(
-                    *(self.tts.synthesize(spoken, lang_code) for lang_code, spoken in audio_items),
+                    *(
+                        self._synthesize_for_prefs(spoken, lang_code, prefs)
+                        for lang_code, spoken in auto_audio_items
+                    ),
                     return_exceptions=True,
                 )
-                for (lang_code, spoken), audio_data in zip(audio_items, synthesized):
+                for (lang_code, spoken), audio_data in zip(auto_audio_items, synthesized):
                     precomputed = audio_data if isinstance(audio_data, bytes) else None
-                    await self._send_tts_audio(message, lang_code, spoken, precomputed_audio=precomputed)
+                    await self._send_tts_audio(
+                        message,
+                        lang_code,
+                        spoken,
+                        prefs=prefs,
+                        precomputed_audio=precomputed,
+                    )
             else:
-                lang_code, spoken = audio_items[0]
-                await self._send_tts_audio(message, lang_code, spoken)
+                lang_code, spoken = auto_audio_items[0]
+                await self._send_tts_audio(message, lang_code, spoken, prefs=prefs)
+
+    async def _synthesize_for_prefs(
+        self,
+        text: str,
+        lang_code: str,
+        prefs: UserPreferences | None,
+    ) -> bytes | None:
+        if prefs and (prefs.audio_voice != "female" or prefs.audio_rate != "normal"):
+            return await self.tts.synthesize(
+                text,
+                lang_code,
+                voice_gender=prefs.audio_voice,
+                rate=prefs.audio_rate,
+            )
+        return await self.tts.synthesize(text, lang_code)
 
     async def _send_tts_audio(
         self,
@@ -914,17 +1133,18 @@ class MiloTranslatorBot:
         lang_code: str,
         text: str,
         *,
+        prefs: UserPreferences | None = None,
         precomputed_audio: bytes | None = None,
-    ) -> None:
+    ) -> bool:
         try:
             await message.chat.send_action(ChatAction.RECORD_VOICE)
             audio_bytes = (
                 precomputed_audio
                 if precomputed_audio is not None
-                else await self.tts.synthesize(text, lang_code)
+                else await self._synthesize_for_prefs(text, lang_code, prefs)
             )
             if not audio_bytes:
-                return
+                return False
             info = SUPPORTED_LANGUAGES[lang_code]
             bio = io.BytesIO(audio_bytes)
             bio.name = f"milo_{lang_code}.mp3"
@@ -934,5 +1154,7 @@ class MiloTranslatorBot:
                 performer="Milo Dịch Thuật",
                 caption=f"🔊 {info['flag']} {info['name']}",
             )
+            return True
         except Exception as exc:
             logger.warning("Failed to send TTS audio for %s: %s", lang_code, exc)
+            return False

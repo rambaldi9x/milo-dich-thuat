@@ -4,12 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections import OrderedDict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from src.config import Settings, TARGET_OPTIONS, TRANSLATION_MODES
+from src.config import (
+    AUDIO_LANG_ORDER,
+    AUDIO_RATE_OPTIONS,
+    AUDIO_VOICE_OPTIONS,
+    Settings,
+    TARGET_OPTIONS,
+    TRANSLATION_MODES,
+)
+from src.language import normalize_audio_langs
 
 
 @dataclass
@@ -18,12 +27,21 @@ class UserPreferences:
     mode: str = "both"
     auto_audio: bool = True
     show_notes: bool = True
+    audio_langs: list[str] = field(default_factory=lambda: list(AUDIO_LANG_ORDER))
+    audio_voice: str = "female"
+    audio_rate: str = "normal"
 
     def validate(self) -> None:
         if self.target_lang not in TARGET_OPTIONS:
             self.target_lang = "auto"
         if self.mode not in TRANSLATION_MODES:
             self.mode = "both"
+        normalized_audio = normalize_audio_langs(self.audio_langs)
+        self.audio_langs = normalized_audio if normalized_audio else list(AUDIO_LANG_ORDER)
+        if self.audio_voice not in AUDIO_VOICE_OPTIONS:
+            self.audio_voice = "female"
+        if self.audio_rate not in AUDIO_RATE_OPTIONS:
+            self.audio_rate = "normal"
 
 
 class UserStateStore:
@@ -53,11 +71,15 @@ class UserStateStore:
                 if isinstance(raw, dict):
                     for uid, data in raw.items():
                         if isinstance(data, dict):
+                            raw_audio_langs = data.get("audio_langs", list(self._settings.default_audio_langs))
                             pref = UserPreferences(
                                 target_lang=str(data.get("target_lang", self._settings.default_target_lang)),
                                 mode=str(data.get("mode", self._settings.default_mode)),
                                 auto_audio=bool(data.get("auto_audio", self._settings.default_auto_audio)),
                                 show_notes=bool(data.get("show_notes", True)),
+                                audio_langs=list(raw_audio_langs) if isinstance(raw_audio_langs, list) else list(self._settings.default_audio_langs),
+                                audio_voice=str(data.get("audio_voice", self._settings.default_audio_voice)),
+                                audio_rate=str(data.get("audio_rate", self._settings.default_audio_rate)),
                             )
                             pref.validate()
                             self._prefs[str(uid)] = pref
@@ -90,10 +112,12 @@ class UserStateStore:
 
     def _write_json(self, path: Path, payload: object) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
+        tmp_path = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
+        tmp_path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        os.replace(tmp_path, path)
 
     def _save(self) -> None:
         payload = {uid: asdict(pref) for uid, pref in self._prefs.items()}
@@ -114,6 +138,9 @@ class UserStateStore:
                 mode=self._settings.default_mode,
                 auto_audio=self._settings.default_auto_audio,
                 show_notes=True,
+                audio_langs=list(self._settings.default_audio_langs),
+                audio_voice=self._settings.default_audio_voice,
+                audio_rate=self._settings.default_audio_rate,
             )
             pref.validate()
             self._prefs[key] = pref
@@ -128,6 +155,9 @@ class UserStateStore:
         mode: str | None = None,
         auto_audio: bool | None = None,
         show_notes: bool | None = None,
+        audio_langs: list[str] | None = None,
+        audio_voice: str | None = None,
+        audio_rate: str | None = None,
     ) -> UserPreferences:
         pref = self.get_prefs(user_id)
         if target_lang is not None and target_lang in TARGET_OPTIONS:
@@ -138,8 +168,33 @@ class UserStateStore:
             pref.auto_audio = auto_audio
         if show_notes is not None:
             pref.show_notes = show_notes
+        if audio_langs is not None:
+            normalized = normalize_audio_langs(audio_langs)
+            if normalized:
+                pref.audio_langs = normalized
+        if audio_voice is not None and audio_voice in AUDIO_VOICE_OPTIONS:
+            pref.audio_voice = audio_voice
+        if audio_rate is not None and audio_rate in AUDIO_RATE_OPTIONS:
+            pref.audio_rate = audio_rate
+        pref.validate()
         self._save()
         return pref
+
+    def toggle_audio_lang(self, user_id: int | str, lang_code: str) -> tuple[UserPreferences, bool]:
+        """Toggle a single pronunciation language while keeping at least one language selected."""
+        pref = self.get_prefs(user_id)
+        current = list(pref.audio_langs)
+        if lang_code not in AUDIO_LANG_ORDER:
+            return pref, False
+        if lang_code in current:
+            if len(current) <= 1:
+                return pref, False
+            updated = [code for code in current if code != lang_code]
+        else:
+            updated = [code for code in AUDIO_LANG_ORDER if code in set(current) | {lang_code}]
+        pref.audio_langs = updated
+        self._save()
+        return pref, True
 
     def register_audio_clip(self, lang_code: str, text: str) -> str:
         """Store (lang_code, text) under a deterministic short token suitable for Telegram callback_data."""

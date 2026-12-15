@@ -10,20 +10,33 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from urllib.parse import urlencode
+
 from aiohttp import web
 from telegram import Update
 from telegram.ext import Application
 
-from src.config import SUPPORTED_LANGUAGES, TARGET_OPTIONS, TRANSLATION_MODES, Settings
+from src.config import (
+    AUDIO_LANG_ORDER,
+    AUDIO_RATE_OPTIONS,
+    AUDIO_VOICE_OPTIONS,
+    SUPPORTED_LANGUAGES,
+    TARGET_OPTIONS,
+    TRANSLATION_MODES,
+    Settings,
+)
 from src.language import (
     detect_language,
+    format_audio_langs_label,
     format_strike_diff_html,
+    normalize_audio_langs,
+    parse_audio_command_args,
     parse_translation_command_args,
     resolve_target_languages,
 )
 from src.state import UserPreferences, UserStateStore
 from src.translator import TranslatorService
-from src.tts import TTSService
+from src.tts import TTSService, resolve_auto_audio_items
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +83,9 @@ class TeleWebApp:
                 code: {"name": info["name"], "flag": info["flag"]}
                 for code, info in SUPPORTED_LANGUAGES.items()
             },
+            "audio_lang_order": list(AUDIO_LANG_ORDER),
+            "audio_voice_options": AUDIO_VOICE_OPTIONS,
+            "audio_rate_options": AUDIO_RATE_OPTIONS,
             "target_options": TARGET_OPTIONS,
             "modes": TRANSLATION_MODES,
             "has_ai": has_ai,
@@ -77,6 +93,13 @@ class TeleWebApp:
             "telegram_configured": self._has_telegram_token(),
             "bot_mode": self.bot_transport_mode,
         }
+
+    @staticmethod
+    def _build_audio_url(token: str, prefs: UserPreferences) -> str:
+        if prefs.audio_voice == "female" and prefs.audio_rate == "normal":
+            return f"/api/audio/{token}"
+        qs = urlencode({"voice": prefs.audio_voice, "rate": prefs.audio_rate})
+        return f"/api/audio/{token}?{qs}"
 
     def attach_telegram_webhook(
         self,
@@ -158,6 +181,9 @@ class TeleWebApp:
         mode = body.get("mode")
         auto_audio = body.get("auto_audio")
         show_notes = body.get("show_notes")
+        raw_audio_langs = body.get("audio_langs")
+        audio_voice = body.get("audio_voice")
+        audio_rate = body.get("audio_rate")
 
         if target_lang is not None and target_lang not in TARGET_OPTIONS:
             return web.json_response({"error": "Ngôn ngữ đích không hợp lệ."}, status=400)
@@ -168,12 +194,28 @@ class TeleWebApp:
         if show_notes is not None and not isinstance(show_notes, bool):
             return web.json_response({"error": "show_notes phải là boolean."}, status=400)
 
+        parsed_audio_langs: list[str] | None = None
+        if raw_audio_langs is not None:
+            if not isinstance(raw_audio_langs, (list, str)):
+                return web.json_response({"error": "audio_langs phải là danh sách mã ngôn ngữ."}, status=400)
+            parsed_audio_langs = normalize_audio_langs(raw_audio_langs)
+            if not parsed_audio_langs:
+                return web.json_response({"error": "Cần chọn ít nhất 1 ngôn ngữ phát âm hợp lệ (vi, en, zh-CN)."}, status=400)
+
+        if audio_voice is not None and audio_voice not in AUDIO_VOICE_OPTIONS:
+            return web.json_response({"error": "Giọng đọc không hợp lệ (female, male)."}, status=400)
+        if audio_rate is not None and audio_rate not in AUDIO_RATE_OPTIONS:
+            return web.json_response({"error": "Tốc độ phát âm không hợp lệ (slow, normal, fast)."}, status=400)
+
         prefs = self.state.update_prefs(
             session_id,
             target_lang=target_lang,
             mode=mode,
             auto_audio=auto_audio,
             show_notes=show_notes,
+            audio_langs=parsed_audio_langs,
+            audio_voice=audio_voice,
+            audio_rate=audio_rate,
         )
         return web.json_response(self._serialize_status(prefs))
 
@@ -202,6 +244,38 @@ class TeleWebApp:
             parts = text.split(maxsplit=1)
             cmd = parts[0].lower().split("@")[0]
             arg = parts[1].strip() if len(parts) > 1 else ""
+            if cmd in {"/speak", "/doc"}:
+                lang_override, speak_text = parse_translation_command_args(arg)
+                if not speak_text:
+                    return web.json_response(
+                        {
+                            "type": "command",
+                            "command": "speak",
+                            "title": "👉 Cách dùng lệnh /speak",
+                            "lines": [
+                                "Nhập văn bản sau /speak (ví dụ: /speak en Good morning hoặc /speak zh 你好).",
+                            ],
+                            "prefs": asdict(prefs),
+                            "inline_actions": [],
+                        }
+                    )
+                speak_lang = lang_override if lang_override in SUPPORTED_LANGUAGES else detect_language(speak_text)
+                speak_token = self.state.register_audio_clip(speak_lang, speak_text)
+                speak_url = self._build_audio_url(speak_token, prefs)
+                lang_info = SUPPORTED_LANGUAGES[speak_lang]
+                return web.json_response(
+                    {
+                        "type": "speak",
+                        "lang": speak_lang,
+                        "lang_info": {"name": lang_info["name"], "flag": lang_info["flag"]},
+                        "text": speak_text,
+                        "audio_token": speak_token,
+                        "audio_url": speak_url,
+                        "auto_audio_urls": [speak_url],
+                        "prefs": asdict(prefs),
+                    }
+                )
+
             if cmd in {"/dich", "/translate", "/fix", "/grammar"}:
                 target_override, parsed_text = parse_translation_command_args(arg)
                 if not parsed_text:
@@ -242,8 +316,10 @@ class TeleWebApp:
                 status=500,
             )
 
+        suppress_auto_audio = bool(body.get("suppress_auto_audio", False))
         translations_payload: list[dict[str, Any]] = []
-        auto_audio_urls: list[str] = []
+        target_spoken_items: list[tuple[str, str]] = []
+        url_by_clip_key: dict[tuple[str, str], str] = {}
 
         for item in result.translations:
             spoken = (item.normal_text if effective_mode == "normal" else None) or item.grammar_text or item.normal_text
@@ -251,9 +327,9 @@ class TeleWebApp:
             audio_url: str | None = None
             if spoken:
                 audio_token = self.state.register_audio_clip(item.target_lang, spoken)
-                audio_url = f"/api/audio/{audio_token}"
-                if prefs.auto_audio:
-                    auto_audio_urls.append(audio_url)
+                audio_url = self._build_audio_url(audio_token, prefs)
+                target_spoken_items.append((item.target_lang, spoken))
+                url_by_clip_key[(item.target_lang, spoken)] = audio_url
 
             tgt_info = SUPPORTED_LANGUAGES[item.target_lang]
             translations_payload.append(
@@ -279,7 +355,26 @@ class TeleWebApp:
                 result.source_lang,
             )
             src_token = self.state.register_audio_clip(result.source_lang, result.corrected_source)
-            corrected_audio_url = f"/api/audio/{src_token}"
+            corrected_audio_url = self._build_audio_url(src_token, prefs)
+            url_by_clip_key[(result.source_lang, result.corrected_source)] = corrected_audio_url
+
+        auto_audio_urls: list[str] = []
+        if not suppress_auto_audio:
+            selected_audio = resolve_auto_audio_items(
+                auto_audio=prefs.auto_audio,
+                audio_langs=prefs.audio_langs,
+                source_lang=result.source_lang,
+                original_text=result.original_text,
+                corrected_source=result.corrected_source,
+                mode=effective_mode,
+                target_spoken_items=target_spoken_items,
+            )
+            for lang_code, spoken_txt in selected_audio:
+                mapped_url = url_by_clip_key.get((lang_code, spoken_txt))
+                if not mapped_url:
+                    tok = self.state.register_audio_clip(lang_code, spoken_txt)
+                    mapped_url = self._build_audio_url(tok, prefs)
+                auto_audio_urls.append(mapped_url)
 
         src_info = SUPPORTED_LANGUAGES[result.source_lang]
         return web.json_response(
@@ -340,9 +435,10 @@ class TeleWebApp:
                     "• Nhắn văn bản bất kỳ (Việt / Anh / Trung) để dịch tự động.",
                     "• /dich [vi|en|zh] <câu> — Dịch nhanh sang ngôn ngữ chỉ định.",
                     "• /fix <câu> — Sửa lỗi ngữ pháp & dịch chuẩn.",
+                    "• /speak [vi|en|zh] <câu> — Phát âm trực tiếp câu theo ngôn ngữ chọn.",
                     "• /lang — Chọn ngôn ngữ đích (Tự động, Việt, Anh, Trung, Tất cả).",
                     "• /mode — Chọn chế độ (Thông thường, Chuẩn ngữ pháp, Cả hai).",
-                    "• /audio — Bật/tắt tự động phát âm thanh.",
+                    "• /audio [on|off|vi|en|zh|all|female|male|slow|normal|fast] — Cấu hình ngôn ngữ phát âm, giọng đọc & tốc độ.",
                     "• /notes — Bật/tắt giải thích ngữ pháp.",
                     "• /status — Xem trạng thái cài đặt hiện tại.",
                 ],
@@ -391,19 +487,40 @@ class TeleWebApp:
             }
 
         if cmd == "/audio":
-            if arg.lower() in {"on", "off", "true", "false"}:
-                enabled = arg.lower() in {"on", "true"}
-                prefs = self.state.update_prefs(session_id, auto_audio=enabled)
+            if arg:
+                parsed = parse_audio_command_args(arg)
+                if parsed is None:
+                    return {
+                        "type": "command",
+                        "command": "audio",
+                        "title": "⚠️ Tham số /audio chưa hợp lệ",
+                        "lines": [
+                            "Ví dụ hợp lệ: /audio en, /audio vi,zh, /audio male slow, /audio all, /audio on, /audio off.",
+                        ],
+                        "prefs": asdict(prefs),
+                        "inline_actions": self._build_audio_actions(prefs),
+                    }
+                if parsed:
+                    prefs = self.state.update_prefs(
+                        session_id,
+                        auto_audio=parsed.get("auto_audio"),  # type: ignore[arg-type]
+                        audio_langs=parsed.get("audio_langs"),  # type: ignore[arg-type]
+                        audio_voice=parsed.get("audio_voice"),  # type: ignore[arg-type]
+                        audio_rate=parsed.get("audio_rate"),  # type: ignore[arg-type]
+                    )
             return {
                 "type": "command",
                 "command": "audio",
                 "title": "🔊 Cài đặt âm thanh phát âm:",
                 "lines": [
-                    "Trạng thái: "
-                    + ("🔊 Bật (tự động phát âm)" if prefs.auto_audio else "🔇 Tắt (chỉ bấm nút nghe)")
+                    "• Tự động phát: "
+                    + ("🔊 Bật (tự động phát âm)" if prefs.auto_audio else "🔇 Tắt (chỉ bấm nút nghe)"),
+                    f"• Ngôn ngữ phát âm: {format_audio_langs_label(prefs.audio_langs)}",
+                    f"• Giọng đọc: {AUDIO_VOICE_OPTIONS[prefs.audio_voice]}",
+                    f"• Tốc độ: {AUDIO_RATE_OPTIONS[prefs.audio_rate]}",
                 ],
                 "prefs": asdict(prefs),
-                "inline_actions": self._build_audio_actions(prefs.auto_audio),
+                "inline_actions": self._build_audio_actions(prefs),
             }
 
         if cmd == "/notes":
@@ -451,6 +568,8 @@ class TeleWebApp:
                     f"• Ngôn ngữ đích: {TARGET_OPTIONS[prefs.target_lang]}",
                     f"• Chế độ dịch: {TRANSLATION_MODES[prefs.mode]}",
                     "• Tự động phát âm: " + ("🔊 Bật" if prefs.auto_audio else "🔇 Tắt"),
+                    f"• Ngôn ngữ phát âm: {format_audio_langs_label(prefs.audio_langs)}",
+                    f"• Giọng & tốc độ đọc: {AUDIO_VOICE_OPTIONS[prefs.audio_voice]} • {AUDIO_RATE_OPTIONS[prefs.audio_rate]}",
                     "• Giải thích ngữ pháp: " + ("📝 Hiện" if prefs.show_notes else "🙈 Ẩn"),
                     f"• Bộ máy ngữ pháp: {engine}",
                 ],
@@ -492,28 +611,83 @@ class TeleWebApp:
             for code, label in TRANSLATION_MODES.items()
         ]
 
-    def _build_audio_actions(self, auto_audio: bool) -> list[dict[str, Any]]:
-        return [
+    def _build_audio_actions(self, prefs: UserPreferences) -> list[dict[str, Any]]:
+        actions: list[dict[str, Any]] = [
             {
                 "kind": "auto_audio",
                 "value": True,
-                "label": ("✅ " if auto_audio else "") + "🔊 Bật tự động phát âm",
-                "active": auto_audio,
+                "label": ("✅ " if prefs.auto_audio else "") + "🔊 Tự động phát",
+                "active": prefs.auto_audio,
             },
             {
                 "kind": "auto_audio",
                 "value": False,
-                "label": ("✅ " if not auto_audio else "") + "🔇 Tắt (chỉ bấm nút)",
-                "active": not auto_audio,
+                "label": ("✅ " if not prefs.auto_audio else "") + "🔇 Tắt tự động",
+                "active": not prefs.auto_audio,
             },
         ]
+        for code in AUDIO_LANG_ORDER:
+            info = SUPPORTED_LANGUAGES[code]
+            selected = code in prefs.audio_langs
+            actions.append(
+                {
+                    "kind": "audio_lang_toggle",
+                    "value": code,
+                    "label": ("✅ " if selected else "⬜ ") + f"{info['flag']} {info['name']}",
+                    "active": selected,
+                }
+            )
+        all_selected = len(prefs.audio_langs) == len(AUDIO_LANG_ORDER)
+        actions.append(
+            {
+                "kind": "audio_langs",
+                "value": list(AUDIO_LANG_ORDER),
+                "label": ("✅ " if all_selected else "") + "🌍 Tất cả",
+                "active": all_selected,
+            }
+        )
+        for v_code, v_label in AUDIO_VOICE_OPTIONS.items():
+            actions.append(
+                {
+                    "kind": "audio_voice",
+                    "value": v_code,
+                    "label": ("✅ " if prefs.audio_voice == v_code else "") + v_label,
+                    "active": prefs.audio_voice == v_code,
+                }
+            )
+        for r_code, r_label in (("slow", "🐢 Chậm"), ("normal", "▶️ Chuẩn"), ("fast", "🐇 Nhanh")):
+            actions.append(
+                {
+                    "kind": "audio_rate",
+                    "value": r_code,
+                    "label": ("✅ " if prefs.audio_rate == r_code else "") + r_label,
+                    "active": prefs.audio_rate == r_code,
+                }
+            )
+        return actions
 
-    async def _synthesize_cached(self, cache_key: str, lang_code: str, text: str) -> bytes | None:
+    async def _synthesize_cached(
+        self,
+        cache_key: str,
+        lang_code: str,
+        text: str,
+        *,
+        voice_gender: str = "female",
+        rate: str = "normal",
+    ) -> bytes | None:
         if cache_key in self._audio_bytes_cache:
             self._audio_bytes_cache.move_to_end(cache_key)
             return self._audio_bytes_cache[cache_key]
 
-        audio_bytes = await self.tts.synthesize(text, lang_code)
+        if voice_gender == "female" and rate == "normal":
+            audio_bytes = await self.tts.synthesize(text, lang_code)
+        else:
+            audio_bytes = await self.tts.synthesize(
+                text,
+                lang_code,
+                voice_gender=voice_gender,
+                rate=rate,
+            )
         if not audio_bytes:
             return None
 
@@ -532,8 +706,22 @@ class TeleWebApp:
                 status=404,
             )
 
+        voice = request.query.get("voice", "female").strip().lower()
+        if voice not in AUDIO_VOICE_OPTIONS:
+            voice = "female"
+        rate = request.query.get("rate", "normal").strip().lower()
+        if rate not in AUDIO_RATE_OPTIONS:
+            rate = "normal"
+
         lang_code, text_to_speak = clip
-        audio_bytes = await self._synthesize_cached(token, lang_code, text_to_speak)
+        cache_key = f"{token}:{voice}:{rate}"
+        audio_bytes = await self._synthesize_cached(
+            cache_key,
+            lang_code,
+            text_to_speak,
+            voice_gender=voice,
+            rate=rate,
+        )
         if not audio_bytes:
             return web.json_response(
                 {"error": "Không thể tạo âm thanh TTS lúc này."},
@@ -560,13 +748,22 @@ class TeleWebApp:
 
         text = str(body.get("text") or "").strip()
         lang = str(body.get("lang") or "").strip()
+        voice = str(body.get("voice") or "female").strip().lower()
+        rate = str(body.get("rate") or "normal").strip().lower()
         if not text or lang not in SUPPORTED_LANGUAGES:
             return web.json_response(
                 {"error": "Thiếu văn bản hoặc mã ngôn ngữ không hợp lệ (vi, en, zh-CN)."},
                 status=400,
             )
+        if voice not in AUDIO_VOICE_OPTIONS:
+            voice = "female"
+        if rate not in AUDIO_RATE_OPTIONS:
+            rate = "normal"
 
-        audio_bytes = await self.tts.synthesize(text, lang)
+        if voice == "female" and rate == "normal":
+            audio_bytes = await self.tts.synthesize(text, lang)
+        else:
+            audio_bytes = await self.tts.synthesize(text, lang, voice_gender=voice, rate=rate)
         if not audio_bytes:
             return web.json_response({"error": "Tạo âm thanh thất bại."}, status=502)
 
