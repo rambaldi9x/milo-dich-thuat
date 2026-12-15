@@ -2,7 +2,24 @@
 
 from __future__ import annotations
 
+import difflib
+import html
 import re
+
+LANG_ALIAS_MAP: dict[str, str] = {
+    "vi": "vi",
+    "vn": "vi",
+    "viet": "vi",
+    "en": "en",
+    "eng": "en",
+    "anh": "en",
+    "zh": "zh-CN",
+    "zh-cn": "zh-CN",
+    "cn": "zh-CN",
+    "trung": "zh-CN",
+    "all": "all",
+    "auto": "auto",
+}
 
 # Vietnamese-specific Unicode diacritics (vowels with tone marks / horn / breve / circumflex / đ)
 _VI_CHAR_RE = re.compile(
@@ -74,3 +91,37 @@ def resolve_target_languages(source_lang: str, target_option: str) -> list[str]:
     if source_lang == "vi":
         return ["en", "zh-CN"]
     return ["vi"]
+
+
+def parse_translation_command_args(raw_args: str) -> tuple[str | None, str]:
+    """Extract optional target language alias prefix and remaining text from /dich or /fix args."""
+    cleaned = raw_args.strip()
+    if not cleaned:
+        return None, ""
+    parts = cleaned.split(maxsplit=1)
+    alias = LANG_ALIAS_MAP.get(parts[0].lower())
+    if alias:
+        return alias, (parts[1].strip() if len(parts) > 1 else "")
+    return None, cleaned
+
+
+def format_strike_diff_html(original: str, corrected: str, lang: str) -> str:
+    """Highlight removed/changed segments in original text with safe <s>...</s> HTML tags."""
+    if lang == "zh-CN":
+        orig_tokens = list(original)
+        corr_tokens = list(corrected)
+    else:
+        orig_tokens = re.findall(r"\w+|[^\w\s]|\s+", original, re.UNICODE)
+        corr_tokens = re.findall(r"\w+|[^\w\s]|\s+", corrected, re.UNICODE)
+
+    matcher = difflib.SequenceMatcher(None, orig_tokens, corr_tokens)
+    parts: list[str] = []
+    for tag, i1, i2, _j1, _j2 in matcher.get_opcodes():
+        segment = "".join(orig_tokens[i1:i2])
+        if not segment:
+            continue
+        if tag == "equal" or not segment.strip():
+            parts.append(html.escape(segment, quote=False))
+        elif tag in {"replace", "delete"}:
+            parts.append(f"<s>{html.escape(segment, quote=False)}</s>")
+    return "".join(parts) if parts else html.escape(original, quote=False)

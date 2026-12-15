@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import difflib
+import asyncio
 import hashlib
 import html
 import io
@@ -31,7 +31,12 @@ from telegram.ext import (
 )
 
 from src.config import SUPPORTED_LANGUAGES, TARGET_OPTIONS, TRANSLATION_MODES, Settings
-from src.language import detect_language, resolve_target_languages
+from src.language import (
+    detect_language,
+    format_strike_diff_html,
+    parse_translation_command_args,
+    resolve_target_languages,
+)
 from src.state import UserPreferences, UserStateStore
 from src.translator import TranslationResult, TranslatorService
 from src.tts import TTSService
@@ -62,48 +67,28 @@ MAIN_REPLY_KEYBOARD = ReplyKeyboardMarkup(
     resize_keyboard=True,
 )
 
-_LANG_ALIAS_MAP = {
-    "vi": "vi",
-    "vn": "vi",
-    "viet": "vi",
-    "en": "en",
-    "eng": "en",
-    "anh": "en",
-    "zh": "zh-CN",
-    "zh-cn": "zh-CN",
-    "cn": "zh-CN",
-    "trung": "zh-CN",
-    "all": "all",
-    "auto": "auto",
-}
-
 _MAX_VOICE_BYTES = 10 * 1024 * 1024
+_DEFAULT_BOT_USERNAME = "milo_dich_thuat_2026_bot"
 
 
 def _escape(text: str) -> str:
     return html.escape(text, quote=False)
 
 
-def _format_strike_diff(original: str, corrected: str, lang: str) -> str:
-    """Highlight removed/changed segments in original text with <s>...</s>."""
-    if lang == "zh-CN":
-        orig_tokens = list(original)
-        corr_tokens = list(corrected)
-    else:
-        orig_tokens = re.findall(r"\w+|[^\w\s]|\s+", original, re.UNICODE)
-        corr_tokens = re.findall(r"\w+|[^\w\s]|\s+", corrected, re.UNICODE)
+_format_strike_diff = format_strike_diff_html
 
-    matcher = difflib.SequenceMatcher(None, orig_tokens, corr_tokens)
-    parts: list[str] = []
-    for tag, i1, i2, _j1, _j2 in matcher.get_opcodes():
-        segment = "".join(orig_tokens[i1:i2])
-        if not segment:
-            continue
-        if tag == "equal" or not segment.strip():
-            parts.append(_escape(segment))
-        elif tag in {"replace", "delete"}:
-            parts.append(f"<s>{_escape(segment)}</s>")
-    return "".join(parts) if parts else _escape(original)
+
+def _bot_username(context: ContextTypes.DEFAULT_TYPE | None) -> str:
+    bot_obj = getattr(context, "bot", None) if context is not None else None
+    username = (getattr(bot_obj, "username", None) or "").strip()
+    return username or _DEFAULT_BOT_USERNAME
+
+
+def _normalize_audio_mime(raw_mime: str | None) -> str:
+    cleaned = (raw_mime or "audio/ogg").split(";", 1)[0].strip().lower()
+    if cleaned == "audio/oga":
+        return "audio/ogg"
+    return cleaned or "audio/ogg"
 
 
 def _split_html_chunks(text: str, max_len: int = 3800) -> list[str]:
@@ -262,6 +247,7 @@ class MiloTranslatorBot:
         if not update.effective_user or not update.message:
             return
         prefs = self.state.get_prefs(update.effective_user.id)
+        bot_uname = _escape(_bot_username(context))
         welcome = (
             "👋 Xin chào! Tôi là <b>Milo Dịch Thuật</b>.\n"
             "Tôi hỗ trợ dịch 3 ngôn ngữ: 🇻🇳 <b>Tiếng Việt</b> • 🇺🇸 <b>Tiếng Anh</b> • 🇨🇳 <b>Tiếng Trung</b>\n\n"
@@ -269,7 +255,7 @@ class MiloTranslatorBot:
             "1️⃣ <b>Dịch thông thường:</b> Nhanh, sát nghĩa gốc.\n"
             "2️⃣ <b>Dịch chuẩn ngữ pháp:</b> Sửa lỗi câu gốc (gạch lỗi sai & chuẩn hóa) + dịch tự nhiên.\n"
             "3️⃣ <b>Âm thanh & Giọng nói:</b> Phát âm MP3 từng bản dịch & nhận tin nhắn thoại (Voice).\n"
-            "4️⃣ <b>Dùng mọi nơi (Inline):</b> Gõ <code>@milo_dich_thuat_2026_bot câu cần dịch</code> ngay trong chat khác.\n\n"
+            f"4️⃣ <b>Dùng mọi nơi (Inline):</b> Gõ <code>@{bot_uname} câu cần dịch</code> ngay trong chat khác.\n\n"
             "<b>Cài đặt hiện tại của bạn:</b>\n"
             f"{format_status_summary(prefs, self.settings.has_ai_provider())}\n\n"
             "👉 Hãy gửi văn bản hoặc tin nhắn thoại bất kỳ để bắt đầu (chạm vào bản dịch để copy nhanh)!"
@@ -283,6 +269,7 @@ class MiloTranslatorBot:
     async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
             return
+        bot_uname = _escape(_bot_username(context))
         help_text = (
             "📖 <b>Hướng dẫn sử dụng Milo Dịch Thuật</b>\n\n"
             "• Nhắn văn bản hoặc gửi <b>tin nhắn thoại (Voice)</b> (Việt / Anh / Trung) để dịch tự động.\n"
@@ -292,7 +279,7 @@ class MiloTranslatorBot:
             "• <code>/mode</code> — Chọn chế độ: ⚡ Thông thường / ✨ Chuẩn ngữ pháp / 🔄 Cả hai.\n"
             "• <code>/audio</code> — Bật/tắt tự động gửi file âm thanh phát âm.\n"
             "• <code>/status</code> — Xem cài đặt hiện tại.\n"
-            "• <b>Inline Mode:</b> Gõ <code>@milo_dich_thuat_2026_bot nội dung</code> ở bất kỳ cuộc trò chuyện nào.\n\n"
+            f"• <b>Inline Mode:</b> Gõ <code>@{bot_uname} nội dung</code> ở bất kỳ cuộc trò chuyện nào.\n\n"
             "💡 Chạm vào khung <code>code</code> để sao chép nhanh bản dịch, hoặc dùng các nút bên dưới tin nhắn để đổi chế độ & nghe phát âm."
         )
         await update.message.reply_text(
@@ -359,12 +346,7 @@ class MiloTranslatorBot:
             return
 
         args = list(getattr(context, "args", None) or [])
-        target_override: str | None = None
-        if args and args[0].lower() in _LANG_ALIAS_MAP:
-            target_override = _LANG_ALIAS_MAP[args[0].lower()]
-            args = args[1:]
-
-        text = " ".join(args).strip()
+        target_override, text = parse_translation_command_args(" ".join(args))
         if not text:
             replied = getattr(update.message, "reply_to_message", None)
             if replied:
@@ -497,7 +479,8 @@ class MiloTranslatorBot:
                 await query.answer("⚠️ Không thể cập nhật bản dịch lúc này.", show_alert=True)
                 return
 
-            formatted = format_translation_message(result, mode, show_notes=show_notes)
+            header_prefix = str(msg_ctx.get("header_prefix") or "")
+            formatted = header_prefix + format_translation_message(result, mode, show_notes=show_notes)
             chunks = _split_html_chunks(formatted, max_len=3800)
             reply_markup, _ = self._build_translation_markup(
                 result,
@@ -515,12 +498,13 @@ class MiloTranslatorBot:
 
         query_text = (inline_query.query or "").strip()
         if not query_text:
+            bot_uname = _escape(_bot_username(context))
             guide = InlineQueryResultArticle(
                 id="milo_guide",
                 title="🌐 Milo Dịch Thuật (Việt • Anh • Trung)",
                 description="Nhập câu Tiếng Việt, Tiếng Anh hoặc Tiếng Trung để dịch & sửa ngữ pháp ngay...",
                 input_message_content=InputTextMessageContent(
-                    "👋 Hãy nhập văn bản sau <code>@milo_dich_thuat_2026_bot</code> để dịch nhanh!",
+                    f"👋 Hãy nhập văn bản sau <code>@{bot_uname}</code> để dịch nhanh!",
                     parse_mode=ParseMode.HTML,
                 ),
             )
@@ -606,6 +590,28 @@ class MiloTranslatorBot:
 
         await inline_query.answer(results, cache_time=10, is_personal=True)
 
+    def _should_handle_group_voice(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> bool:
+        chat = getattr(update.message, "chat", None)
+        chat_type = getattr(chat, "type", None)
+        if chat_type not in {ChatType.GROUP, ChatType.SUPERGROUP, "group", "supergroup"}:
+            return True
+
+        bot_obj = getattr(context, "bot", None)
+        bot_username = (getattr(bot_obj, "username", None) or "").strip()
+        bot_id = getattr(bot_obj, "id", None)
+
+        caption = str(getattr(update.message, "caption", None) or "")
+        if bot_username and f"@{bot_username.lower()}" in caption.lower():
+            return True
+
+        replied = getattr(update.message, "reply_to_message", None)
+        replied_from = getattr(replied, "from_user", None)
+        return bool(replied_from and bot_id is not None and getattr(replied_from, "id", None) == bot_id)
+
     async def handle_voice(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.effective_user or not update.message:
             return
@@ -614,12 +620,15 @@ class MiloTranslatorBot:
         if not media:
             return
 
+        if not self._should_handle_group_voice(update, context):
+            return
+
         file_size = getattr(media, "file_size", None) or 0
         if file_size > _MAX_VOICE_BYTES:
             await update.message.reply_text("⚠️ File âm thanh quá lớn (tối đa 10 MB). Vui lòng gửi đoạn ngắn hơn nhé!")
             return
 
-        if not self.settings.gemini_api_key:
+        if not self.settings.has_real_gemini_key():
             await update.message.reply_text(
                 "⚠️ Tính năng dịch tin nhắn thoại cần cấu hình <code>GEMINI_API_KEY</code>.",
                 parse_mode=ParseMode.HTML,
@@ -645,7 +654,7 @@ class MiloTranslatorBot:
             )
             return
 
-        mime_type = getattr(media, "mime_type", None) or "audio/ogg"
+        mime_type = _normalize_audio_mime(getattr(media, "mime_type", None))
         stt = await self.translator.transcribe_audio(audio_bytes, mime_type=mime_type)
         if not stt or not stt.get("transcript"):
             await self._deliver_final_chunks(
@@ -863,6 +872,8 @@ class MiloTranslatorBot:
             target_langs=target_langs,
             mode=effective_mode,
             show_notes=prefs.show_notes,
+            user_id=user_id,
+            header_prefix=header_prefix,
         )
         formatted = header_prefix + format_translation_message(
             result,
@@ -885,13 +896,33 @@ class MiloTranslatorBot:
         )
 
         if prefs.auto_audio and audio_items:
-            for lang_code, spoken in audio_items:
+            if len(audio_items) > 1:
+                synthesized = await asyncio.gather(
+                    *(self.tts.synthesize(spoken, lang_code) for lang_code, spoken in audio_items),
+                    return_exceptions=True,
+                )
+                for (lang_code, spoken), audio_data in zip(audio_items, synthesized):
+                    precomputed = audio_data if isinstance(audio_data, bytes) else None
+                    await self._send_tts_audio(message, lang_code, spoken, precomputed_audio=precomputed)
+            else:
+                lang_code, spoken = audio_items[0]
                 await self._send_tts_audio(message, lang_code, spoken)
 
-    async def _send_tts_audio(self, message, lang_code: str, text: str) -> None:
+    async def _send_tts_audio(
+        self,
+        message,
+        lang_code: str,
+        text: str,
+        *,
+        precomputed_audio: bytes | None = None,
+    ) -> None:
         try:
             await message.chat.send_action(ChatAction.RECORD_VOICE)
-            audio_bytes = await self.tts.synthesize(text, lang_code)
+            audio_bytes = (
+                precomputed_audio
+                if precomputed_audio is not None
+                else await self.tts.synthesize(text, lang_code)
+            )
             if not audio_bytes:
                 return
             info = SUPPORTED_LANGUAGES[lang_code]

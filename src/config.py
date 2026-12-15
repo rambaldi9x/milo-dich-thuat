@@ -74,6 +74,11 @@ def _resolve_webhook_url() -> str:
     return ""
 
 
+def _is_real_secret(value: str) -> bool:
+    cleaned = value.strip()
+    return bool(cleaned and not cleaned.lower().startswith("your_"))
+
+
 @dataclass(frozen=True)
 class Settings:
     telegram_bot_token: str
@@ -153,8 +158,13 @@ class Settings:
         )
 
     def has_real_telegram_token(self) -> bool:
-        token = self.telegram_bot_token
-        return bool(token and token != "your_telegram_bot_token_here")
+        return _is_real_secret(self.telegram_bot_token)
+
+    def has_real_gemini_key(self) -> bool:
+        return _is_real_secret(self.gemini_api_key)
+
+    def has_real_openai_key(self) -> bool:
+        return _is_real_secret(self.openai_api_key)
 
     def should_use_webhook(self) -> bool:
         if self.telegram_mode == "polling":
@@ -176,10 +186,12 @@ class Settings:
         return f"{self.telegram_webhook_url.rstrip('/')}{self.telegram_webhook_path}"
 
     def has_ai_provider(self) -> bool:
-        if self.translation_provider == "gemini" and self.gemini_api_key:
+        has_gemini = self.has_real_gemini_key()
+        has_openai = self.has_real_openai_key()
+        if self.translation_provider == "gemini" and has_gemini:
             return True
-        if self.translation_provider == "openai" and self.openai_api_key:
+        if self.translation_provider == "openai" and has_openai:
             return True
         if self.translation_provider not in {"free", "none"}:
-            return bool(self.gemini_api_key or self.openai_api_key)
+            return has_gemini or has_openai
         return False

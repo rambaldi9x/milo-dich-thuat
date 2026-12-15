@@ -44,11 +44,14 @@ def make_settings(tmp_path: Path, *, gemini_api_key: str = "") -> Settings:
 def make_bot_update(
     text: str = "",
     *,
+    user_id: int = 4242,
     callback_data: str | None = None,
     chat_type: str = ChatType.PRIVATE,
     reply_to_text: str | None = None,
     reply_from_user_id: int | None = None,
     voice_bytes: bytes | None = None,
+    voice_mime: str = "audio/ogg",
+    caption: str | None = None,
 ):
     placeholder = SimpleNamespace(edit_text=AsyncMock())
     chat = SimpleNamespace(type=chat_type, send_action=AsyncMock())
@@ -58,7 +61,7 @@ def make_bot_update(
             caption=None,
             from_user=SimpleNamespace(id=reply_from_user_id) if reply_from_user_id is not None else None,
         )
-        if reply_to_text is not None
+        if (reply_to_text is not None or reply_from_user_id is not None)
         else None
     )
     voice = None
@@ -66,12 +69,13 @@ def make_bot_update(
         tg_file = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(voice_bytes)))
         voice = SimpleNamespace(
             file_size=len(voice_bytes),
-            mime_type="audio/ogg",
+            mime_type=voice_mime,
             get_file=AsyncMock(return_value=tg_file),
         )
 
     message = SimpleNamespace(
         text=text,
+        caption=caption,
         chat=chat,
         reply_to_message=replied,
         voice=voice,
@@ -79,7 +83,7 @@ def make_bot_update(
         reply_text=AsyncMock(return_value=placeholder),
         reply_audio=AsyncMock(),
     )
-    user = SimpleNamespace(id=4242)
+    user = SimpleNamespace(id=user_id)
     query = (
         SimpleNamespace(
             data=callback_data,
@@ -536,3 +540,107 @@ async def test_both_mode_uses_ai_normal_text_when_free_returns_original(tmp_path
 
     assert result.translations[0].normal_text == "anh ấy đi học hôm qua"
     assert result.translations[0].grammar_text == "Hôm qua anh ấy đã đi học."
+
+
+def test_settings_ignores_placeholder_keys(tmp_path: Path):
+    s_placeholder = make_settings(tmp_path, gemini_api_key="your_gemini_api_key_here_for_ai")
+    assert s_placeholder.has_real_gemini_key() is False
+    assert s_placeholder.has_ai_provider() is False
+
+    s_real = make_settings(tmp_path, gemini_api_key="AIzaFakeRealKey123")
+    assert s_real.has_real_gemini_key() is True
+    assert s_real.has_ai_provider() is True
+
+
+@pytest.mark.asyncio
+async def test_voice_mime_normalization_group_guard_and_header_preservation(tmp_path: Path):
+    settings = make_settings(tmp_path, gemini_api_key="AIzaFakeRealKey123")
+    bot = MiloTranslatorBot(settings)
+    ctx = SimpleNamespace(args=[], bot=SimpleNamespace(id=999, username="milo_bot"))
+
+    # Group voice without mention/reply is ignored
+    upd_group_voice, _ = make_bot_update(voice_bytes=b"OGG", chat_type=ChatType.GROUP)
+    with patch.object(bot.translator, "transcribe_audio", new=AsyncMock()) as mock_stt:
+        await bot.handle_voice(upd_group_voice, ctx)
+        mock_stt.assert_not_awaited()
+
+    # Private voice with "audio/ogg; codecs=opus" normalizes mime and keeps transcript header on mode switch
+    fake_res = TranslationResult(
+        source_lang="en",
+        original_text="he go home",
+        corrected_source="He goes home.",
+        translations=[
+            TargetTranslation(target_lang="vi", normal_text="anh ấy về nhà", grammar_text="Anh ấy về nhà.")
+        ],
+        used_ai=True,
+    )
+    upd_voice, voice_placeholder = make_bot_update(
+        voice_bytes=b"OGG_OPUS",
+        voice_mime="audio/ogg; codecs=opus",
+    )
+    bot.state.update_prefs(4242, auto_audio=False)
+    with (
+        patch.object(
+            bot.translator,
+            "transcribe_audio",
+            new=AsyncMock(return_value={"transcript": "he go home", "language": "en"}),
+        ) as mock_stt,
+        patch.object(bot.translator, "translate", new=AsyncMock(return_value=fake_res)),
+    ):
+        await bot.handle_voice(upd_voice, ctx)
+        mock_stt.assert_awaited_once_with(b"OGG_OPUS", mime_type="audio/ogg")
+
+        markup = voice_placeholder.edit_text.call_args.kwargs["reply_markup"]
+        mode_cb = next(
+            btn.callback_data
+            for row in markup.inline_keyboard
+            for btn in row
+            if btn.callback_data.startswith("msg_mode:") and btn.callback_data.endswith(":normal")
+        )
+        upd_cb, _ = make_bot_update(callback_data=mode_cb)
+        await bot.handle_callback(upd_cb, ctx)
+        edited_html = upd_cb.callback_query.edit_message_text.call_args.args[0]
+        assert "Nhận diện giọng nói" in edited_html
+        assert "Thông thường" in edited_html
+
+
+@pytest.mark.asyncio
+async def test_user_scoped_message_context_and_parallel_auto_audio(tmp_path: Path):
+    settings = make_settings(tmp_path, gemini_api_key="AIzaFakeRealKey123")
+    bot = MiloTranslatorBot(settings)
+    ctx = SimpleNamespace(args=[], bot=SimpleNamespace(id=999, username="milo_bot"))
+
+    tok_a = bot.state.register_message_context(
+        text="Xin chào",
+        source_lang="vi",
+        target_langs=["en", "zh-CN"],
+        mode="both",
+        show_notes=True,
+        user_id=101,
+    )
+    tok_b = bot.state.register_message_context(
+        text="Xin chào",
+        source_lang="vi",
+        target_langs=["en", "zh-CN"],
+        mode="both",
+        show_notes=True,
+        user_id=202,
+    )
+    assert tok_a != tok_b
+
+    multi_res = TranslationResult(
+        source_lang="vi",
+        original_text="Xin chào",
+        translations=[
+            TargetTranslation(target_lang="en", normal_text="Hello", grammar_text="Hello."),
+            TargetTranslation(target_lang="zh-CN", normal_text="你好", grammar_text="你好。"),
+        ],
+    )
+    upd_multi, _ = make_bot_update("Xin chào", user_id=303)
+    with (
+        patch.object(bot.translator, "translate", new=AsyncMock(return_value=multi_res)),
+        patch.object(bot.tts, "synthesize", new=AsyncMock(side_effect=[b"MP3_EN", b"MP3_ZH"])) as mock_tts,
+    ):
+        await bot.handle_text(upd_multi, ctx)
+    assert mock_tts.await_count == 2
+    assert upd_multi.message.reply_audio.await_count == 2

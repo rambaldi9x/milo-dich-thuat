@@ -15,7 +15,12 @@ from telegram import Update
 from telegram.ext import Application
 
 from src.config import SUPPORTED_LANGUAGES, TARGET_OPTIONS, TRANSLATION_MODES, Settings
-from src.language import detect_language, resolve_target_languages
+from src.language import (
+    detect_language,
+    format_strike_diff_html,
+    parse_translation_command_args,
+    resolve_target_languages,
+)
 from src.state import UserPreferences, UserStateStore
 from src.translator import TranslatorService
 from src.tts import TTSService
@@ -189,14 +194,47 @@ class TeleWebApp:
         session_id = _normalize_session_id(body.get("session_id"))
         prefs = self.state.get_prefs(session_id)
 
-        if text.startswith("/"):
-            return web.json_response(self._handle_command(text, session_id, prefs))
+        effective_mode = prefs.mode
+        effective_target_option = prefs.target_lang
+        translate_text = text
 
-        source_lang = detect_language(text)
-        target_langs = resolve_target_languages(source_lang, prefs.target_lang)
+        if text.startswith("/"):
+            parts = text.split(maxsplit=1)
+            cmd = parts[0].lower().split("@")[0]
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            if cmd in {"/dich", "/translate", "/fix", "/grammar"}:
+                target_override, parsed_text = parse_translation_command_args(arg)
+                if not parsed_text:
+                    cmd_label = "/fix" if cmd in {"/fix", "/grammar"} else "/dich"
+                    return web.json_response(
+                        {
+                            "type": "command",
+                            "command": cmd.lstrip("/"),
+                            "title": f"👉 Cách dùng lệnh {cmd_label}",
+                            "lines": [
+                                f"Hãy nhập nội dung sau {cmd_label} (ví dụ: {cmd_label} he go school hoặc {cmd_label} zh Xin chào).",
+                            ],
+                            "prefs": asdict(prefs),
+                            "inline_actions": [],
+                        }
+                    )
+                translate_text = parsed_text
+                if target_override:
+                    effective_target_option = target_override
+                if cmd in {"/fix", "/grammar"}:
+                    effective_mode = "grammar"
+            else:
+                return web.json_response(self._handle_command(text, session_id, prefs))
+
+        mode_override = body.get("mode")
+        if isinstance(mode_override, str) and mode_override in TRANSLATION_MODES:
+            effective_mode = mode_override
+
+        source_lang = detect_language(translate_text)
+        target_langs = resolve_target_languages(source_lang, effective_target_option)
 
         try:
-            result = await self.translator.translate(text, source_lang, target_langs, prefs.mode)
+            result = await self.translator.translate(translate_text, source_lang, target_langs, effective_mode)
         except Exception as exc:
             logger.exception("TeleWeb translation error: %s", exc)
             return web.json_response(
@@ -208,7 +246,7 @@ class TeleWebApp:
         auto_audio_urls: list[str] = []
 
         for item in result.translations:
-            spoken = item.grammar_text or item.normal_text
+            spoken = (item.normal_text if effective_mode == "normal" else None) or item.grammar_text or item.normal_text
             audio_token: str | None = None
             audio_url: str | None = None
             if spoken:
@@ -222,18 +260,24 @@ class TeleWebApp:
                 {
                     "target_lang": item.target_lang,
                     "target_info": {"name": tgt_info["name"], "flag": tgt_info["flag"]},
-                    "normal_text": item.normal_text,
-                    "grammar_text": item.grammar_text,
-                    "pinyin": item.pinyin,
-                    "grammar_note": item.grammar_note,
+                    "normal_text": item.normal_text if effective_mode in {"normal", "both"} else None,
+                    "grammar_text": item.grammar_text if effective_mode in {"grammar", "both"} else None,
+                    "pinyin": item.pinyin if effective_mode in {"grammar", "both"} else None,
+                    "grammar_note": item.grammar_note if (prefs.show_notes and effective_mode in {"grammar", "both"}) else None,
                     "spoken_text": spoken,
                     "audio_token": audio_token,
                     "audio_url": audio_url,
                 }
             )
 
+        corrected_diff_html: str | None = None
         corrected_audio_url: str | None = None
-        if result.corrected_source and result.corrected_source != result.original_text:
+        if effective_mode in {"grammar", "both"} and result.corrected_source and result.corrected_source != result.original_text:
+            corrected_diff_html = format_strike_diff_html(
+                result.original_text,
+                result.corrected_source,
+                result.source_lang,
+            )
             src_token = self.state.register_audio_clip(result.source_lang, result.corrected_source)
             corrected_audio_url = f"/api/audio/{src_token}"
 
@@ -244,11 +288,17 @@ class TeleWebApp:
                 "source_lang": result.source_lang,
                 "source_info": {"name": src_info["name"], "flag": src_info["flag"]},
                 "original_text": result.original_text,
-                "corrected_source": result.corrected_source,
-                "source_grammar_note": result.source_grammar_note,
+                "corrected_source": result.corrected_source if effective_mode in {"grammar", "both"} else None,
+                "corrected_diff_html": corrected_diff_html,
+                "source_grammar_note": (
+                    result.source_grammar_note
+                    if (prefs.show_notes and effective_mode in {"grammar", "both"})
+                    else None
+                ),
                 "corrected_source_audio_url": corrected_audio_url,
                 "used_ai": result.used_ai,
-                "mode": prefs.mode,
+                "mode": effective_mode,
+                "show_notes": prefs.show_notes,
                 "prefs": asdict(prefs),
                 "translations": translations_payload,
                 "auto_audio_urls": auto_audio_urls,
@@ -288,9 +338,12 @@ class TeleWebApp:
                 "title": "📖 Hướng dẫn sử dụng Milo Dịch Thuật",
                 "lines": [
                     "• Nhắn văn bản bất kỳ (Việt / Anh / Trung) để dịch tự động.",
+                    "• /dich [vi|en|zh] <câu> — Dịch nhanh sang ngôn ngữ chỉ định.",
+                    "• /fix <câu> — Sửa lỗi ngữ pháp & dịch chuẩn.",
                     "• /lang — Chọn ngôn ngữ đích (Tự động, Việt, Anh, Trung, Tất cả).",
                     "• /mode — Chọn chế độ (Thông thường, Chuẩn ngữ pháp, Cả hai).",
                     "• /audio — Bật/tắt tự động phát âm thanh.",
+                    "• /notes — Bật/tắt giải thích ngữ pháp.",
                     "• /status — Xem trạng thái cài đặt hiện tại.",
                 ],
                 "prefs": asdict(prefs),
@@ -353,6 +406,37 @@ class TeleWebApp:
                 "inline_actions": self._build_audio_actions(prefs.auto_audio),
             }
 
+        if cmd == "/notes":
+            if arg.lower() in {"on", "off", "true", "false"}:
+                enabled = arg.lower() in {"on", "true"}
+                prefs = self.state.update_prefs(session_id, show_notes=enabled)
+            elif not arg:
+                prefs = self.state.update_prefs(session_id, show_notes=not prefs.show_notes)
+            return {
+                "type": "command",
+                "command": "notes",
+                "title": "📝 Giải thích ngữ pháp:",
+                "lines": [
+                    "Trạng thái: "
+                    + ("📝 Đang hiện giải thích ngữ pháp" if prefs.show_notes else "🙈 Đang ẩn giải thích ngữ pháp")
+                ],
+                "prefs": asdict(prefs),
+                "inline_actions": [
+                    {
+                        "kind": "show_notes",
+                        "value": True,
+                        "label": ("✅ " if prefs.show_notes else "") + "📝 Hiện giải thích",
+                        "active": prefs.show_notes,
+                    },
+                    {
+                        "kind": "show_notes",
+                        "value": False,
+                        "label": ("✅ " if not prefs.show_notes else "") + "🙈 Ẩn giải thích",
+                        "active": not prefs.show_notes,
+                    },
+                ],
+            }
+
         if cmd == "/status":
             engine = (
                 f"🤖 AI ({self.settings.translation_provider})"
@@ -367,6 +451,7 @@ class TeleWebApp:
                     f"• Ngôn ngữ đích: {TARGET_OPTIONS[prefs.target_lang]}",
                     f"• Chế độ dịch: {TRANSLATION_MODES[prefs.mode]}",
                     "• Tự động phát âm: " + ("🔊 Bật" if prefs.auto_audio else "🔇 Tắt"),
+                    "• Giải thích ngữ pháp: " + ("📝 Hiện" if prefs.show_notes else "🙈 Ẩn"),
                     f"• Bộ máy ngữ pháp: {engine}",
                 ],
                 "prefs": asdict(prefs),

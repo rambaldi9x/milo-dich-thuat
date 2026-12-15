@@ -145,6 +145,33 @@ async def test_teleweb_chat_commands_translation_and_cached_audio(tmp_path: Path
         r_missing_audio = await client.get("/api/audio/notfound123")
         assert r_missing_audio.status == 404
 
+        # TeleWeb /dich, /fix, /notes commands & diff HTML + show_notes=False
+        with (
+            patch.object(teleweb.translator, "translate", new=AsyncMock(return_value=fake_result)) as mock_tr,
+            patch.object(teleweb.tts, "synthesize", new=AsyncMock(return_value=b"ID3FAKE_MP3")),
+        ):
+            r_fix = await client.post("/api/chat", json={"message": "/fix he go home", "session_id": "u2"})
+            assert r_fix.status == 200
+            d_fix = await r_fix.json()
+            assert d_fix["type"] == "translation"
+            assert d_fix["mode"] == "grammar"
+            assert "<s>he</s>" in d_fix["corrected_diff_html"]
+            assert d_fix["translations"][0]["normal_text"] is None
+            assert d_fix["translations"][0]["grammar_text"] == "Anh ấy về nhà."
+            mock_tr.assert_awaited_once_with("he go home", "en", ["vi"], "grammar")
+
+            r_notes_off = await client.post("/api/chat", json={"message": "/notes off", "session_id": "u2"})
+            assert r_notes_off.status == 200
+            d_notes = await r_notes_off.json()
+            assert d_notes["command"] == "notes"
+            assert d_notes["prefs"]["show_notes"] is False
+
+            r_dich = await client.post("/api/chat", json={"message": "/dich zh he go home", "session_id": "u2"})
+            assert r_dich.status == 200
+            d_dich = await r_dich.json()
+            assert d_dich["source_grammar_note"] is None
+            assert d_dich["translations"][0]["grammar_note"] is None
+
 
 def test_cloud_env_settings_resolution(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("PORT", "10000")

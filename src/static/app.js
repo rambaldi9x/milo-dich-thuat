@@ -20,6 +20,7 @@
   const targetLangSelect = document.getElementById("targetLangSelect");
   const modeSelect = document.getElementById("modeSelect");
   const autoAudioToggle = document.getElementById("autoAudioToggle");
+  const showNotesToggle = document.getElementById("showNotesToggle");
   const engineStatusCard = document.getElementById("engineStatusCard");
   const headerStatus = document.getElementById("headerStatus");
   const sidebarPreview = document.getElementById("sidebarPreview");
@@ -133,6 +134,9 @@
     targetLangSelect.value = prefs.target_lang;
     modeSelect.value = prefs.mode;
     autoAudioToggle.checked = Boolean(prefs.auto_audio);
+    if (showNotesToggle && typeof prefs.show_notes === "boolean") {
+      showNotesToggle.checked = Boolean(prefs.show_notes);
+    }
 
     if (typeof statusData.has_ai === "boolean") {
       const aiLabel = statusData.has_ai
@@ -244,6 +248,9 @@
     if ((data.mode === "grammar" || data.mode === "both") && data.corrected_source) {
       if (data.corrected_source !== data.original_text || data.source_grammar_note) {
         htmlParts.push(`<div class="corrected-box">`);
+        if (data.corrected_diff_html) {
+          htmlParts.push(`<div class="diff-line">❌ <em>Lỗi gốc:</em> ${data.corrected_diff_html}</div>`);
+        }
         if (data.corrected_source !== data.original_text) {
           htmlParts.push(`<div><strong>✍️ Câu gốc chuẩn ngữ pháp:</strong> ${escapeHtml(data.corrected_source)}</div>`);
         }
@@ -419,6 +426,9 @@
   targetLangSelect.addEventListener("change", () => updatePrefs({ target_lang: targetLangSelect.value }));
   modeSelect.addEventListener("change", () => updatePrefs({ mode: modeSelect.value }));
   autoAudioToggle.addEventListener("change", () => updatePrefs({ auto_audio: autoAudioToggle.checked }));
+  if (showNotesToggle) {
+    showNotesToggle.addEventListener("change", () => updatePrefs({ show_notes: showNotesToggle.checked }));
+  }
 
   document.querySelectorAll(".kb-btn").forEach((btn) => {
     btn.addEventListener("click", () => sendMessage(btn.getAttribute("data-command")));

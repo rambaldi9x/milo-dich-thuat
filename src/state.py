@@ -165,9 +165,11 @@ class UserStateStore:
         target_langs: list[str],
         mode: str,
         show_notes: bool,
+        user_id: int | str = "default",
+        header_prefix: str = "",
     ) -> str:
         """Store translation request context for in-place mode/note toggle callbacks."""
-        raw_key = f"{source_lang}|{','.join(target_langs)}|{text}"
+        raw_key = f"{user_id}|{source_lang}|{','.join(target_langs)}|{header_prefix}|{text}"
         token = hashlib.sha1(raw_key.encode("utf-8")).hexdigest()[:10]
         self._msg_cache[token] = {
             "text": text,
@@ -175,6 +177,7 @@ class UserStateStore:
             "target_langs": list(target_langs),
             "mode": mode,
             "show_notes": show_notes,
+            "header_prefix": header_prefix,
         }
         self._msg_cache.move_to_end(token)
         while len(self._msg_cache) > self._max_msg_cache:

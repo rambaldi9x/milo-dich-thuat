@@ -547,9 +547,9 @@ class TranslatorService:
         return await self._call_gemini_parts([{"text": prompt}], multimodal=False)
 
     async def _call_gemini_parts(self, parts: list[dict], *, multimodal: bool = False) -> str | None:
-        api_key = self._settings.gemini_api_key
-        if not api_key:
+        if not self._settings.has_real_gemini_key():
             return None
+        api_key = self._settings.gemini_api_key
 
         candidate_models = self._gemini_candidate_models(multimodal=multimodal)
         headers = {
@@ -592,7 +592,7 @@ class TranslatorService:
         mime_type: str = "audio/ogg",
     ) -> dict[str, str] | None:
         """Transcribe a voice note / audio clip in vi/en/zh-CN using Gemini multimodal."""
-        if not audio_bytes or not self._settings.gemini_api_key:
+        if not audio_bytes or not self._settings.has_real_gemini_key():
             return None
 
         encoded = base64.b64encode(audio_bytes).decode("ascii")

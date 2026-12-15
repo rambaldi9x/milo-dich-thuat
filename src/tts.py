@@ -67,7 +67,7 @@ class TTSService:
                                 buffer.extend(data)
                     return bytes(buffer)
 
-                audio_data = await asyncio.wait_for(_collect(), timeout=8.0)
+                audio_data = await asyncio.wait_for(_collect(), timeout=5.0)
                 if audio_data:
                     return audio_data
             except Exception as exc:

@@ -1,6 +1,10 @@
 """Tests for language detection and routing."""
 
-from src.language import detect_language, resolve_target_languages
+from src.language import (
+    detect_language,
+    parse_translation_command_args,
+    resolve_target_languages,
+)
 
 
 def test_detect_vietnamese_with_diacritics():
@@ -41,3 +45,11 @@ def test_resolve_targets_specific_and_all():
     assert resolve_target_languages("vi", "en") == ["en"]
     assert resolve_target_languages("en", "en") == ["vi", "zh-CN"]
     assert resolve_target_languages("vi", "all") == ["en", "zh-CN"]
+
+
+def test_parse_translation_command_args():
+    assert parse_translation_command_args("zh Xin chào") == ("zh-CN", "Xin chào")
+    assert parse_translation_command_args("EN hello world") == ("en", "hello world")
+    assert parse_translation_command_args("he go home") == (None, "he go home")
+    assert parse_translation_command_args("vi") == ("vi", "")
+    assert parse_translation_command_args("   ") == (None, "")
