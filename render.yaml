@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: milo-dich-thuat-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py --no-browser
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.10"
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TRANSLATION_PROVIDER
+        value: gemini
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: TELEGRAM_MODE
+        value: auto
+      - key: DEFAULT_TARGET_LANG
+        value: auto
+      - key: DEFAULT_MODE
+        value: both
+      - key: DEFAULT_AUTO_AUDIO
+        value: "true"

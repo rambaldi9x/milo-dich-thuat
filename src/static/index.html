@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Milo Dịch Thuật — TeleWeb Chatbot</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="teleweb-shell">
+    <!-- Left Sidebar (Telegram Web style) -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <div class="brand-row">
+          <div class="brand-badge">M</div>
+          <div>
+            <div class="brand-title">TeleWeb</div>
+            <div class="brand-subtitle">Milo Dịch Thuật</div>
+          </div>
+        </div>
+        <button class="icon-btn" id="themeToggleBtn" title="Đổi giao diện Sáng/Tối" aria-label="Đổi giao diện">
+          🌙
+        </button>
+      </div>
+
+      <div class="chat-list">
+        <div class="chat-item active">
+          <div class="avatar avatar-bot">🤖</div>
+          <div class="chat-meta">
+            <div class="chat-top">
+              <span class="chat-name">Milo Dịch Thuật</span>
+              <span class="chat-badge">BOT</span>
+            </div>
+            <div class="chat-preview" id="sidebarPreview">Việt ↔ Anh ↔ Trung • Có âm thanh</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-panel">
+        <div class="panel-section-title">⚙️ Cấu hình dịch nhanh</div>
+
+        <label class="field-label" for="targetLangSelect">Ngôn ngữ đích</label>
+        <select id="targetLangSelect" class="tg-select">
+          <option value="auto">🌐 Tự động (Việt ↔ Anh &amp; Trung)</option>
+          <option value="vi">🇻🇳 Tiếng Việt</option>
+          <option value="en">🇺🇸 Tiếng Anh</option>
+          <option value="zh-CN">🇨🇳 Tiếng Trung</option>
+          <option value="all">🌍 Tất cả (Việt + Anh + Trung)</option>
+        </select>
+
+        <label class="field-label" for="modeSelect">Chế độ dịch</label>
+        <select id="modeSelect" class="tg-select">
+          <option value="both">🔄 Cả hai chế độ</option>
+          <option value="normal">⚡ Dịch thông thường</option>
+          <option value="grammar">✨ Dịch chuẩn ngữ pháp</option>
+        </select>
+
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-title">🔊 Tự động phát âm</div>
+            <div class="toggle-sub">Tự phát MP3 sau khi dịch</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="autoAudioToggle" checked>
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="status-card" id="engineStatusCard">
+          <div class="status-line"><span class="dot online"></span> TeleWeb đang kết nối...</div>
+        </div>
+      </div>
+
+      <div class="samples-panel">
+        <div class="panel-section-title">💬 Thử nhanh câu mẫu</div>
+        <div class="sample-chips">
+          <button class="sample-chip" data-text="Hôm nay thời tiết rất đẹp, tôi muốn đi uống cà phê.">🇻🇳 Câu Tiếng Việt</button>
+          <button class="sample-chip" data-text="he go to school yesterday and forget his book">🇺🇸 Câu EN sai ngữ pháp</button>
+          <button class="sample-chip" data-text="我昨天去北京学习汉语，觉得非常有趣。">🇨🇳 Câu Tiếng Trung</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Chat Area -->
+    <main class="chat-main">
+      <header class="chat-header">
+        <div class="chat-header-left">
+          <button class="icon-btn mobile-only" id="sidebarToggleBtn" aria-label="Mở cài đặt">☰</button>
+          <div class="avatar avatar-bot">🤖</div>
+          <div>
+            <div class="header-title">
+              Milo Dịch Thuật
+              <span class="verified-badge" title="Bot Dịch Thuật">✓</span>
+            </div>
+            <div class="header-status" id="headerStatus">bot • Tiếng Việt • Tiếng Anh • Tiếng Trung</div>
+          </div>
+        </div>
+        <div class="chat-header-actions">
+          <button class="pill-btn" id="statusBtn" title="Xem trạng thái">/status</button>
+          <button class="pill-btn" id="clearChatBtn" title="Xóa lịch sử chat trên màn hình">🗑️ Xóa chat</button>
+        </div>
+      </header>
+
+      <section class="messages-viewport" id="messagesViewport">
+        <div class="messages-list" id="messagesList">
+          <div class="date-divider"><span>Hôm nay</span></div>
+        </div>
+      </section>
+
+      <div class="typing-indicator hidden" id="typingIndicator">
+        <span class="typing-dots"><span></span><span></span><span></span></span>
+        <span>Milo đang dịch và xử lý ngữ pháp...</span>
+      </div>
+
+      <!-- Telegram Bot Quick Keyboard -->
+      <div class="quick-keyboard">
+        <button class="kb-btn" data-command="/lang">🌐 Đổi ngôn ngữ</button>
+        <button class="kb-btn" data-command="/mode">⚙️ Chế độ dịch</button>
+        <button class="kb-btn" data-command="/audio">🔊 Âm thanh</button>
+        <button class="kb-btn" data-command="/help">❓ Hướng dẫn</button>
+      </div>
+
+      <!-- Composer -->
+      <footer class="composer">
+        <textarea
+          id="messageInput"
+          rows="1"
+          placeholder="Nhập Tiếng Việt, Tiếng Anh hoặc Tiếng Trung để dịch... (Enter để gửi, Shift+Enter xuống dòng)"
+        ></textarea>
+        <button class="send-btn" id="sendBtn" title="Gửi (Enter)" aria-label="Gửi tin nhắn">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
+            <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"></path>
+          </svg>
+        </button>
+      </footer>
+    </main>
+  </div>
+
+  <!-- Hidden global audio player controller -->
+  <audio id="globalAudio" preload="none"></audio>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

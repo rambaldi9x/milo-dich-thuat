@@ -1,0 +1,185 @@
+"""Configuration and constants for Milo Dịch Thuật."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+
+SUPPORTED_LANGUAGES: dict[str, dict[str, str]] = {
+    "vi": {
+        "name": "Tiếng Việt",
+        "flag": "🇻🇳",
+        "google_code": "vi",
+        "mymemory_code": "vi-VN",
+        "gtts_code": "vi",
+        "edge_voice": "vi-VN-HoaiMyNeural",
+        "edge_voice_alt": "vi-VN-NamMinhNeural",
+    },
+    "en": {
+        "name": "Tiếng Anh",
+        "flag": "🇺🇸",
+        "google_code": "en",
+        "mymemory_code": "en-GB",
+        "gtts_code": "en",
+        "edge_voice": "en-US-JennyNeural",
+        "edge_voice_alt": "en-US-GuyNeural",
+    },
+    "zh-CN": {
+        "name": "Tiếng Trung",
+        "flag": "🇨🇳",
+        "google_code": "zh-CN",
+        "mymemory_code": "zh-CN",
+        "gtts_code": "zh-CN",
+        "edge_voice": "zh-CN-XiaoxiaoNeural",
+        "edge_voice_alt": "zh-CN-YunxiNeural",
+    },
+}
+
+TARGET_OPTIONS: dict[str, str] = {
+    "auto": "🌐 Tự động (Việt ↔ Anh & Trung)",
+    "vi": "🇻🇳 Tiếng Việt",
+    "en": "🇺🇸 Tiếng Anh",
+    "zh-CN": "🇨🇳 Tiếng Trung",
+    "all": "🌍 Tất cả (Việt + Anh + Trung)",
+}
+
+TRANSLATION_MODES: dict[str, str] = {
+    "normal": "⚡ Dịch thông thường",
+    "grammar": "✨ Dịch chuẩn ngữ pháp",
+    "both": "🔄 Cả hai chế độ",
+}
+
+
+def _resolve_webhook_url() -> str:
+    explicit = os.getenv("TELEGRAM_WEBHOOK_URL", "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+
+    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip()
+    if render_url:
+        return render_url.rstrip("/")
+
+    for domain_var in ("RAILWAY_PUBLIC_DOMAIN", "KOYEB_PUBLIC_DOMAIN"):
+        domain = os.getenv(domain_var, "").strip()
+        if domain:
+            if not domain.startswith(("http://", "https://")):
+                domain = f"https://{domain}"
+            return domain.rstrip("/")
+    return ""
+
+
+@dataclass(frozen=True)
+class Settings:
+    telegram_bot_token: str
+    translation_provider: str
+    gemini_api_key: str
+    gemini_model: str
+    openai_api_key: str
+    openai_base_url: str
+    openai_model: str
+    default_target_lang: str
+    default_mode: str
+    default_auto_audio: bool
+    data_dir: Path
+    web_host: str = "127.0.0.1"
+    web_port: int = 8765
+    telegram_mode: str = "auto"
+    telegram_webhook_url: str = ""
+    telegram_webhook_path: str = "/telegram/webhook"
+    telegram_webhook_secret: str = ""
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        default_target = os.getenv("DEFAULT_TARGET_LANG", "auto").strip()
+        if default_target not in TARGET_OPTIONS:
+            default_target = "auto"
+
+        default_mode = os.getenv("DEFAULT_MODE", "both").strip().lower()
+        if default_mode not in TRANSLATION_MODES:
+            default_mode = "both"
+
+        auto_audio_raw = os.getenv("DEFAULT_AUTO_AUDIO", "true").strip().lower()
+        default_auto_audio = auto_audio_raw in {"1", "true", "yes", "on"}
+
+        explicit_host = os.getenv("WEB_HOST", "").strip()
+        if explicit_host:
+            web_host = explicit_host
+        elif os.getenv("PORT"):
+            web_host = "0.0.0.0"
+        else:
+            web_host = "127.0.0.1"
+
+        port_raw = (os.getenv("PORT") or os.getenv("WEB_PORT") or "8765").strip()
+        try:
+            web_port = int(port_raw)
+        except ValueError:
+            web_port = 8765
+
+        data_dir_raw = os.getenv("DATA_DIR", "").strip()
+        data_dir = Path(data_dir_raw) if data_dir_raw else (BASE_DIR / "data")
+
+        telegram_mode = os.getenv("TELEGRAM_MODE", "auto").strip().lower()
+        if telegram_mode not in {"auto", "webhook", "polling"}:
+            telegram_mode = "auto"
+
+        webhook_path = os.getenv("TELEGRAM_WEBHOOK_PATH", "/telegram/webhook").strip() or "/telegram/webhook"
+        if not webhook_path.startswith("/"):
+            webhook_path = f"/{webhook_path}"
+
+        return cls(
+            telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
+            translation_provider=os.getenv("TRANSLATION_PROVIDER", "gemini").strip().lower(),
+            gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+            gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip(),
+            openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
+            openai_base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/"),
+            openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip(),
+            default_target_lang=default_target,
+            default_mode=default_mode,
+            default_auto_audio=default_auto_audio,
+            data_dir=data_dir,
+            web_host=web_host,
+            web_port=web_port,
+            telegram_mode=telegram_mode,
+            telegram_webhook_url=_resolve_webhook_url(),
+            telegram_webhook_path=webhook_path,
+            telegram_webhook_secret=os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip(),
+        )
+
+    def has_real_telegram_token(self) -> bool:
+        token = self.telegram_bot_token
+        return bool(token and token != "your_telegram_bot_token_here")
+
+    def should_use_webhook(self) -> bool:
+        if self.telegram_mode == "polling":
+            return False
+        if self.telegram_mode == "webhook":
+            return bool(self.telegram_webhook_url)
+        return bool(self.telegram_webhook_url and self.telegram_webhook_url.startswith("https://"))
+
+    def effective_webhook_secret(self) -> str:
+        if self.telegram_webhook_secret:
+            return self.telegram_webhook_secret
+        if self.has_real_telegram_token():
+            return hashlib.sha256(f"milo:{self.telegram_bot_token}".encode("utf-8")).hexdigest()[:32]
+        return ""
+
+    def full_webhook_url(self) -> str:
+        if not self.telegram_webhook_url:
+            return ""
+        return f"{self.telegram_webhook_url.rstrip('/')}{self.telegram_webhook_path}"
+
+    def has_ai_provider(self) -> bool:
+        if self.translation_provider == "gemini" and self.gemini_api_key:
+            return True
+        if self.translation_provider == "openai" and self.openai_api_key:
+            return True
+        if self.translation_provider not in {"free", "none"}:
+            return bool(self.gemini_api_key or self.openai_api_key)
+        return False

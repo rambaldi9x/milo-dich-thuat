@@ -1,0 +1,11 @@
+# Môi trường & cache cục bộ
+.venv/
+.cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Bí mật & dữ liệu người dùng runtime
+.env
+data/
+*.log
