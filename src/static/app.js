@@ -149,7 +149,20 @@
       .replace(/"/g, "&quot;");
   }
 
-  function appendUserBubble(text) {
+  function appendRowToEngine(row, targetEngine) {
+    const engine = targetEngine || activeThreadEngine;
+    if (engine === activeThreadEngine) {
+      messagesList.appendChild(row);
+      scrollToBottom();
+      return;
+    }
+    if (!Array.isArray(engineThreads[engine])) {
+      engineThreads[engine] = [];
+    }
+    engineThreads[engine].push(row);
+  }
+
+  function appendUserBubble(text, targetEngine) {
     const row = document.createElement("div");
     row.className = "msg-row out";
     row.innerHTML = `
@@ -158,8 +171,7 @@
         <div class="bubble-meta"><span>${nowTime()}</span><span>✓✓</span></div>
       </div>
     `;
-    messagesList.appendChild(row);
-    scrollToBottom();
+    appendRowToEngine(row, targetEngine);
   }
 
   function playNextInQueue() {
@@ -443,7 +455,7 @@
     });
   }
 
-  function appendCommandBubble(data) {
+  function appendCommandBubble(data, targetEngine) {
     const row = document.createElement("div");
     row.className = "msg-row in";
 
@@ -492,11 +504,10 @@
       row.appendChild(kb);
     }
 
-    messagesList.appendChild(row);
-    scrollToBottom();
+    appendRowToEngine(row, targetEngine);
   }
 
-  function appendSpeakBubble(data) {
+  function appendSpeakBubble(data, targetEngine) {
     const row = document.createElement("div");
     row.className = "msg-row in";
     const info = data.lang_info || { flag: "🔊", name: data.lang };
@@ -521,8 +532,7 @@
       kb.appendChild(btn);
     }
     if (kb.children.length > 0) row.appendChild(kb);
-    messagesList.appendChild(row);
-    scrollToBottom();
+    appendRowToEngine(row, targetEngine);
 
     if (data.audio_url) {
       playSingleAudio(data.audio_url, bubble, `${info.flag} ${info.name}`);
@@ -695,7 +705,7 @@
     });
   }
 
-  function appendTranslationBubble(data) {
+  function appendTranslationBubble(data, targetEngine) {
     const row = document.createElement("div");
     row.className = "msg-row in";
     const bubble = document.createElement("div");
@@ -709,8 +719,7 @@
       row.appendChild(kb);
     }
 
-    messagesList.appendChild(row);
-    scrollToBottom();
+    appendRowToEngine(row, targetEngine);
 
     // Auto-play audio queue if enabled
     if (Array.isArray(data.auto_audio_urls) && data.auto_audio_urls.length > 0) {
@@ -726,7 +735,7 @@
     }
   }
 
-  function appendErrorBubble(msg) {
+  function appendErrorBubble(msg, targetEngine) {
     const row = document.createElement("div");
     row.className = "msg-row in";
     row.innerHTML = `
@@ -735,8 +744,7 @@
         <div class="bubble-meta"><span>${nowTime()}</span></div>
       </div>
     `;
-    messagesList.appendChild(row);
-    scrollToBottom();
+    appendRowToEngine(row, targetEngine);
   }
 
   async function sendMessage(textOverride) {
@@ -744,13 +752,15 @@
     const text = raw.trim();
     if (!text) return;
 
+    const targetEngine = activeThreadEngine;
+
     if (typeof textOverride !== "string") {
       messageInput.value = "";
       messageInput.style.height = "auto";
     }
     setSidebarOpen(false);
 
-    appendUserBubble(text);
+    appendUserBubble(text, targetEngine);
     typingIndicator.classList.remove("hidden");
     sendBtn.disabled = true;
 
@@ -758,25 +768,25 @@
       const resp = await apiFetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: text, session_id: sessionId }),
+        body: JSON.stringify({ message: text, bot_engine: targetEngine, session_id: sessionId }),
       });
       const data = await resp.json();
       if (!resp.ok) {
-        appendErrorBubble(data.error || "Không thể xử lý yêu cầu.");
+        appendErrorBubble(data.error || "Không thể xử lý yêu cầu.", targetEngine);
         return;
       }
 
       if (data.type === "command") {
-        appendCommandBubble(data);
+        appendCommandBubble(data, targetEngine);
         if (data.prefs) syncPrefsUI({ prefs: data.prefs });
       } else if (data.type === "speak") {
-        appendSpeakBubble(data);
+        appendSpeakBubble(data, targetEngine);
         if (data.prefs) syncPrefsUI({ prefs: data.prefs });
       } else if (data.type === "translation") {
-        appendTranslationBubble(data);
+        appendTranslationBubble(data, targetEngine);
       }
     } catch (err) {
-      appendErrorBubble("Mất kết nối tới máy chủ TeleWeb. Hãy kiểm tra cửa sổ chạy bot.");
+      appendErrorBubble("Mất kết nối tới máy chủ TeleWeb. Hãy kiểm tra cửa sổ chạy bot.", targetEngine);
     } finally {
       typingIndicator.classList.add("hidden");
       sendBtn.disabled = false;
