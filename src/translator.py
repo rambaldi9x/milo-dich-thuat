@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 
 import httpx
@@ -40,8 +41,18 @@ class TranslationResult:
 class TranslatorService:
     """Provides normal translation, grammar-corrected translation, and AI/free fallbacks."""
 
+    _BING_LANG_MAP = {"vi": "vi", "en": "en", "zh-CN": "zh-Hans"}
+    _BROWSER_HEADERS = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+    }
+
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+        self._bing_creds: tuple[str, str, str, float] | None = None
+        self._bing_lock = asyncio.Lock()
 
     async def translate(
         self,
@@ -121,7 +132,7 @@ class TranslatorService:
 
         # 1) Fast async Google Translate GTX endpoint
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=8.0, headers=self._BROWSER_HEADERS) as client:
                 resp = await client.get(
                     "https://translate.googleapis.com/translate_a/single",
                     params={
@@ -143,7 +154,32 @@ class TranslatorService:
         except Exception as exc:
             logger.debug("Google GTX translate failed for %s -> %s: %s", source_lang, target_lang, exc)
 
-        # 2) Fallback: deep-translator GoogleTranslator
+        # 2) Fallback: Google clients5 dict-chrome-ex endpoint
+        try:
+            async with httpx.AsyncClient(timeout=8.0, headers=self._BROWSER_HEADERS) as client:
+                resp = await client.get(
+                    "https://clients5.google.com/translate_a/t",
+                    params={
+                        "client": "dict-chrome-ex",
+                        "sl": src_code,
+                        "tl": tgt_code,
+                        "q": text,
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            translated = self._extract_clients5_text(data)
+            if translated:
+                return translated
+        except Exception as exc:
+            logger.debug("Google clients5 translate failed for %s -> %s: %s", source_lang, target_lang, exc)
+
+        # 3) Fallback: Bing Translator (resilient on Cloud IPs)
+        bing_text = await self._bing_translate(text, source_lang, target_lang)
+        if bing_text:
+            return bing_text
+
+        # 4) Fallback: deep-translator GoogleTranslator
         try:
             translated = await asyncio.to_thread(
                 lambda: GoogleTranslator(source=src_code, target=tgt_code).translate(text)
@@ -153,11 +189,11 @@ class TranslatorService:
         except Exception as exc:
             logger.debug("Fallback GoogleTranslator failed for %s -> %s: %s", source_lang, target_lang, exc)
 
-        # 3) Fallback: MyMemory API (free, no key needed)
+        # 5) Fallback: MyMemory API (free, no key needed)
         mm_src = SUPPORTED_LANGUAGES[source_lang]["mymemory_code"]
         mm_tgt = SUPPORTED_LANGUAGES[target_lang]["mymemory_code"]
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=8.0) as client:
                 resp = await client.get(
                     "https://api.mymemory.translated.net/get",
                     params={"q": text[:500], "langpair": f"{mm_src}|{mm_tgt}"},
@@ -171,6 +207,75 @@ class TranslatorService:
             logger.warning("MyMemory fallback failed for %s -> %s: %s", source_lang, target_lang, exc)
 
         return text
+
+    @staticmethod
+    def _extract_clients5_text(data: object) -> str:
+        if isinstance(data, list) and data:
+            if isinstance(data[0], str):
+                return "".join(str(x) for x in data if isinstance(x, str)).strip()
+            if isinstance(data[0], list):
+                return "".join(
+                    str(seg[0]) for seg in data[0] if isinstance(seg, list) and seg and seg[0]
+                ).strip()
+        if isinstance(data, dict) and data.get("sentences"):
+            return "".join(
+                str(s.get("trans", "")) for s in data["sentences"] if isinstance(s, dict)
+            ).strip()
+        return ""
+
+    async def _get_bing_creds(self, client: httpx.AsyncClient, force_refresh: bool = False) -> tuple[str, str, str] | None:
+        now = time.monotonic()
+        if not force_refresh and self._bing_creds and (now - self._bing_creds[3]) < 600:
+            ig, key, token, _ = self._bing_creds
+            return ig, key, token
+
+        async with self._bing_lock:
+            now = time.monotonic()
+            if not force_refresh and self._bing_creds and (now - self._bing_creds[3]) < 600:
+                ig, key, token, _ = self._bing_creds
+                return ig, key, token
+
+            resp = await client.get("https://www.bing.com/translator")
+            resp.raise_for_status()
+            ig_match = re.search(r'IG:"([^"]+)"', resp.text)
+            tok_match = re.search(r'params_AbusePreventionHelper\s*=\s*\[(\d+),"([^"]+)"', resp.text)
+            if not ig_match or not tok_match:
+                return None
+            ig, key, token = ig_match.group(1), tok_match.group(1), tok_match.group(2)
+            self._bing_creds = (ig, key, token, time.monotonic())
+            return ig, key, token
+
+    async def _bing_translate(self, text: str, source_lang: str, target_lang: str) -> str | None:
+        src = self._BING_LANG_MAP.get(source_lang, source_lang)
+        tgt = self._BING_LANG_MAP.get(target_lang, target_lang)
+        try:
+            async with httpx.AsyncClient(timeout=10.0, headers=self._BROWSER_HEADERS, follow_redirects=True) as client:
+                creds = await self._get_bing_creds(client)
+                if not creds:
+                    return None
+                ig, key, token = creds
+                resp = await client.post(
+                    f"https://www.bing.com/ttranslatev3?isVertical=1&&IG={ig}&IID=translator.5023.1",
+                    data={"fromLang": src, "to": tgt, "text": text, "token": token, "key": key},
+                )
+                if resp.status_code in {401, 403}:
+                    creds = await self._get_bing_creds(client, force_refresh=True)
+                    if not creds:
+                        return None
+                    ig, key, token = creds
+                    resp = await client.post(
+                        f"https://www.bing.com/ttranslatev3?isVertical=1&&IG={ig}&IID=translator.5023.1",
+                        data={"fromLang": src, "to": tgt, "text": text, "token": token, "key": key},
+                    )
+                resp.raise_for_status()
+                payload = resp.json()
+            if isinstance(payload, list) and payload:
+                translations = payload[0].get("translations") or []
+                if translations and translations[0].get("text"):
+                    return str(translations[0]["text"]).strip()
+        except Exception as exc:
+            logger.warning("Bing translate fallback failed for %s -> %s: %s", source_lang, target_lang, exc)
+        return None
 
     async def _translate_with_ai(
         self,

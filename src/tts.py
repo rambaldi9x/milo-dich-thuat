@@ -42,13 +42,18 @@ class TTSService:
             try:
                 communicate = edge_tts.Communicate(text=text, voice=voice)
                 buffer = bytearray()
-                async for chunk in communicate.stream():
-                    if chunk.get("type") == "audio":
-                        data = chunk.get("data")
-                        if data:
-                            buffer.extend(data)
-                if buffer:
+
+                async def _collect() -> bytes:
+                    async for chunk in communicate.stream():
+                        if chunk.get("type") == "audio":
+                            data = chunk.get("data")
+                            if data:
+                                buffer.extend(data)
                     return bytes(buffer)
+
+                audio_data = await asyncio.wait_for(_collect(), timeout=8.0)
+                if audio_data:
+                    return audio_data
             except Exception as exc:
                 logger.warning("edge-tts failed for %s (%s): %s", lang_code, voice, exc)
         return None

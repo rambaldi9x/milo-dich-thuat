@@ -233,3 +233,11 @@ async def test_bot_commands_callbacks_and_text_with_audio(tmp_path: Path):
         upd_tts_cb.message.reply_audio.assert_awaited_once()
 
 
+def test_extract_clients5_text_variants():
+    assert TranslatorService._extract_clients5_text(["Xin chào"]) == "Xin chào"
+    assert TranslatorService._extract_clients5_text([[["Hello", "Xin chào"]]]) == "Hello"
+    assert TranslatorService._extract_clients5_text({"sentences": [{"trans": "你好"}]}) == "你好"
+    assert TranslatorService._extract_clients5_text({}) == ""
+
+
+
