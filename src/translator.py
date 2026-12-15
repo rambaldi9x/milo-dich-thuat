@@ -206,6 +206,12 @@ class TranslatorService:
         except Exception as exc:
             logger.warning("MyMemory fallback failed for %s -> %s: %s", source_lang, target_lang, exc)
 
+        # 6) Final fallback: AI literal translation when free endpoints are rate-limited on Cloud
+        if self._settings.has_ai_provider():
+            ai_literal = await self._translate_literal_with_ai(text, source_lang, target_lang)
+            if ai_literal:
+                return ai_literal
+
         return text
 
     @staticmethod
@@ -256,6 +262,7 @@ class TranslatorService:
                 ig, key, token = creds
                 resp = await client.post(
                     f"https://www.bing.com/ttranslatev3?isVertical=1&&IG={ig}&IID=translator.5023.1",
+                    headers={"Origin": "https://www.bing.com", "Referer": "https://www.bing.com/translator"},
                     data={"fromLang": src, "to": tgt, "text": text, "token": token, "key": key},
                 )
                 if resp.status_code in {401, 403}:
@@ -265,6 +272,7 @@ class TranslatorService:
                     ig, key, token = creds
                     resp = await client.post(
                         f"https://www.bing.com/ttranslatev3?isVertical=1&&IG={ig}&IID=translator.5023.1",
+                        headers={"Origin": "https://www.bing.com", "Referer": "https://www.bing.com/translator"},
                         data={"fromLang": src, "to": tgt, "text": text, "token": token, "key": key},
                     )
                 resp.raise_for_status()
@@ -277,6 +285,40 @@ class TranslatorService:
             logger.warning("Bing translate fallback failed for %s -> %s: %s", source_lang, target_lang, exc)
         return None
 
+    async def _call_ai_raw(self, prompt: str) -> str | None:
+        provider = self._settings.translation_provider
+        if provider == "gemini" or (provider not in {"openai", "free", "none"} and self._settings.gemini_api_key):
+            return await self._call_gemini(prompt)
+        if provider == "openai" or self._settings.openai_api_key:
+            return await self._call_openai(prompt)
+        return None
+
+    async def _translate_literal_with_ai(
+        self,
+        text: str,
+        source_lang: str,
+        target_lang: str,
+    ) -> str | None:
+        src_name = SUPPORTED_LANGUAGES[source_lang]["name"]
+        tgt_name = SUPPORTED_LANGUAGES[target_lang]["name"]
+        prompt = (
+            f"Translate the following text directly and literally from {src_name} ({source_lang}) "
+            f"to {tgt_name} ({target_lang}) without changing its tone or adding explanations. "
+            'Return ONLY valid JSON: {"translation": "..."}\n\n'
+            f"Text:\n{text}"
+        )
+        raw = await self._call_ai_raw(prompt)
+        if not raw:
+            return None
+        cleaned = _CODE_FENCE_RE.sub("", raw.strip()).strip()
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(parsed, dict) and parsed.get("translation"):
+            return str(parsed["translation"]).strip()
+        return None
+
     async def _translate_with_ai(
         self,
         text: str,
@@ -284,14 +326,7 @@ class TranslatorService:
         target_langs: list[str],
     ) -> dict | None:
         prompt = self._build_ai_prompt(text, source_lang, target_langs)
-        provider = self._settings.translation_provider
-
-        raw_json: str | None = None
-        if provider == "gemini" or (provider not in {"openai", "free", "none"} and self._settings.gemini_api_key):
-            raw_json = await self._call_gemini(prompt)
-        elif provider == "openai" or self._settings.openai_api_key:
-            raw_json = await self._call_openai(prompt)
-
+        raw_json = await self._call_ai_raw(prompt)
         if not raw_json:
             return None
 
@@ -508,6 +543,12 @@ def _basic_polish(text: str, lang: str) -> str:
 async def _languagetool_fix_english(text: str) -> tuple[str, list[str]]:
     """Use public LanguageTool API to fix common English grammar/spelling issues."""
     if len(text) > 1500:
+        # 6) Final fallback: AI literal translation when free endpoints are rate-limited on Cloud
+        if self._settings.has_ai_provider():
+            ai_literal = await self._translate_literal_with_ai(text, source_lang, target_lang)
+            if ai_literal:
+                return ai_literal
+
         return text, []
 
     try:
@@ -520,10 +561,22 @@ async def _languagetool_fix_english(text: str) -> tuple[str, list[str]]:
             data = resp.json()
     except Exception as exc:
         logger.debug("LanguageTool check skipped: %s", exc)
+        # 6) Final fallback: AI literal translation when free endpoints are rate-limited on Cloud
+        if self._settings.has_ai_provider():
+            ai_literal = await self._translate_literal_with_ai(text, source_lang, target_lang)
+            if ai_literal:
+                return ai_literal
+
         return text, []
 
     matches = data.get("matches") or []
     if not matches:
+        # 6) Final fallback: AI literal translation when free endpoints are rate-limited on Cloud
+        if self._settings.has_ai_provider():
+            ai_literal = await self._translate_literal_with_ai(text, source_lang, target_lang)
+            if ai_literal:
+                return ai_literal
+
         return text, []
 
     # Apply replacements from right to left so offsets stay valid
@@ -540,6 +593,12 @@ async def _languagetool_fix_english(text: str) -> tuple[str, list[str]]:
             edits.append((offset, length, replacement, msg))
 
     if not edits:
+        # 6) Final fallback: AI literal translation when free endpoints are rate-limited on Cloud
+        if self._settings.has_ai_provider():
+            ai_literal = await self._translate_literal_with_ai(text, source_lang, target_lang)
+            if ai_literal:
+                return ai_literal
+
         return text, []
 
     edits.sort(key=lambda item: item[0], reverse=True)
