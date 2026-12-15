@@ -246,7 +246,7 @@ async def test_translate_literal_with_ai_parses_json(tmp_path: Path):
         telegram_bot_token="123456:TEST_TOKEN",
         translation_provider="gemini",
         gemini_api_key="fake-key",
-        gemini_model="gemini-3.5-flash-lite",
+        gemini_model="gemini-3.1-flash-lite-preview",
         openai_api_key="",
         openai_base_url="https://api.openai.com/v1",
         openai_model="gpt-4o-mini",
@@ -259,6 +259,45 @@ async def test_translate_literal_with_ai_parses_json(tmp_path: Path):
     with patch.object(service, "_call_ai_raw", new=AsyncMock(return_value='{"translation": "Hôm qua anh ấy đi học."}')):
         out = await service._translate_literal_with_ai("he go to school yesterday", "en", "vi")
     assert out == "Hôm qua anh ấy đi học."
+
+
+@pytest.mark.asyncio
+async def test_both_mode_uses_ai_normal_text_when_free_returns_original(tmp_path: Path):
+    settings = Settings(
+        telegram_bot_token="123456:TEST_TOKEN",
+        translation_provider="gemini",
+        gemini_api_key="fake-key",
+        gemini_model="gemini-3.1-flash-lite-preview",
+        openai_api_key="",
+        openai_base_url="https://api.openai.com/v1",
+        openai_model="gpt-4o-mini",
+        default_target_lang="auto",
+        default_mode="both",
+        default_auto_audio=True,
+        data_dir=tmp_path / "data",
+    )
+    service = TranslatorService(settings)
+    ai_payload = {
+        "corrected_source": "He went to school yesterday.",
+        "source_grammar_note": "Sửa thì quá khứ: go -> went.",
+        "targets": {
+            "vi": {
+                "normal_text": "anh ấy đi học hôm qua",
+                "text": "Hôm qua anh ấy đã đi học.",
+                "pinyin": None,
+                "note": "Quá khứ tự nhiên.",
+            }
+        },
+    }
+    with (
+        patch.object(service, "_google_translate", new=AsyncMock(return_value="he go to school yesterday")),
+        patch.object(service, "_translate_with_ai", new=AsyncMock(return_value=ai_payload)),
+    ):
+        result = await service.translate("he go to school yesterday", "en", ["vi"], "both")
+
+    assert result.translations[0].normal_text == "anh ấy đi học hôm qua"
+    assert result.translations[0].grammar_text == "Hôm qua anh ấy đã đi học."
+
 
 
 

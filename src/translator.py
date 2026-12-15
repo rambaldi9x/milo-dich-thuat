@@ -67,24 +67,38 @@ class TranslatorService:
             original_text=cleaned,
         )
 
-        # 1) Normal translation (fast, literal/direct)
+        # 1) Normal + Grammar execution (parallel when both & AI provider is active)
         normal_map: dict[str, str] = {}
-        if mode in {"normal", "both"}:
-            normal_map = await self._translate_normal_batch(cleaned, source_lang, target_langs)
-
-        # 2) Grammar-corrected translation
         grammar_data: dict | None = None
-        if mode in {"grammar", "both"}:
-            if self._settings.has_ai_provider():
-                grammar_data = await self._translate_with_ai(cleaned, source_lang, target_langs)
-                if grammar_data is not None:
-                    result.used_ai = True
 
-            if grammar_data is None:
+        if mode == "both" and self._settings.has_ai_provider():
+            normal_res, grammar_res = await asyncio.gather(
+                self._translate_normal_batch(cleaned, source_lang, target_langs, allow_ai_fallback=False),
+                self._translate_with_ai(cleaned, source_lang, target_langs),
+            )
+            normal_map = normal_res
+            grammar_data = grammar_res
+            if grammar_data is not None:
+                result.used_ai = True
+            else:
                 grammar_data = await self._translate_grammar_free(cleaned, source_lang, target_langs)
-
             result.corrected_source = grammar_data.get("corrected_source")
             result.source_grammar_note = grammar_data.get("source_grammar_note")
+        else:
+            if mode in {"normal", "both"}:
+                normal_map = await self._translate_normal_batch(cleaned, source_lang, target_langs)
+
+            if mode in {"grammar", "both"}:
+                if self._settings.has_ai_provider():
+                    grammar_data = await self._translate_with_ai(cleaned, source_lang, target_langs)
+                    if grammar_data is not None:
+                        result.used_ai = True
+
+                if grammar_data is None:
+                    grammar_data = await self._translate_grammar_free(cleaned, source_lang, target_langs)
+
+                result.corrected_source = grammar_data.get("corrected_source")
+                result.source_grammar_note = grammar_data.get("source_grammar_note")
 
         grammar_targets = (grammar_data or {}).get("targets", {})
 
@@ -92,6 +106,10 @@ class TranslatorService:
             g_item = grammar_targets.get(lang, {})
             normal_txt = normal_map.get(lang)
             grammar_txt = g_item.get("text")
+
+            # If free translators failed on Cloud IP and returned original text, use AI literal text
+            if (not normal_txt or (normal_txt == cleaned and lang != source_lang)) and g_item.get("normal_text"):
+                normal_txt = g_item["normal_text"]
 
             # If normal mode failed or wasn't run in 'both', keep clean data
             if mode == "normal" and not normal_txt:
@@ -114,8 +132,15 @@ class TranslatorService:
         text: str,
         source_lang: str,
         target_langs: list[str],
+        *,
+        allow_ai_fallback: bool = True,
     ) -> dict[str, str]:
-        tasks = [self._google_translate(text, source_lang, lang) for lang in target_langs]
+        async def _run_one(lang: str) -> str:
+            if allow_ai_fallback:
+                return await self._google_translate(text, source_lang, lang)
+            return await self._google_translate(text, source_lang, lang, allow_ai_fallback=False)
+
+        tasks = [_run_one(lang) for lang in target_langs]
         outputs = await asyncio.gather(*tasks, return_exceptions=True)
         mapped: dict[str, str] = {}
         for lang, out in zip(target_langs, outputs):
@@ -126,13 +151,20 @@ class TranslatorService:
                 mapped[lang] = out
         return mapped
 
-    async def _google_translate(self, text: str, source_lang: str, target_lang: str) -> str:
+    async def _google_translate(
+        self,
+        text: str,
+        source_lang: str,
+        target_lang: str,
+        *,
+        allow_ai_fallback: bool = True,
+    ) -> str:
         src_code = SUPPORTED_LANGUAGES[source_lang]["google_code"]
         tgt_code = SUPPORTED_LANGUAGES[target_lang]["google_code"]
 
         # 1) Fast async Google Translate GTX endpoint
         try:
-            async with httpx.AsyncClient(timeout=8.0, headers=self._BROWSER_HEADERS) as client:
+            async with httpx.AsyncClient(timeout=4.0, headers=self._BROWSER_HEADERS) as client:
                 resp = await client.get(
                     "https://translate.googleapis.com/translate_a/single",
                     params={
@@ -156,7 +188,7 @@ class TranslatorService:
 
         # 2) Fallback: Google clients5 dict-chrome-ex endpoint
         try:
-            async with httpx.AsyncClient(timeout=8.0, headers=self._BROWSER_HEADERS) as client:
+            async with httpx.AsyncClient(timeout=4.0, headers=self._BROWSER_HEADERS) as client:
                 resp = await client.get(
                     "https://clients5.google.com/translate_a/t",
                     params={
@@ -174,26 +206,16 @@ class TranslatorService:
         except Exception as exc:
             logger.debug("Google clients5 translate failed for %s -> %s: %s", source_lang, target_lang, exc)
 
-        # 3) Fallback: Bing Translator (resilient on Cloud IPs)
+        # 3) Fallback: Bing Translator
         bing_text = await self._bing_translate(text, source_lang, target_lang)
         if bing_text:
             return bing_text
 
-        # 4) Fallback: deep-translator GoogleTranslator
-        try:
-            translated = await asyncio.to_thread(
-                lambda: GoogleTranslator(source=src_code, target=tgt_code).translate(text)
-            )
-            if translated:
-                return translated
-        except Exception as exc:
-            logger.debug("Fallback GoogleTranslator failed for %s -> %s: %s", source_lang, target_lang, exc)
-
-        # 5) Fallback: MyMemory API (free, no key needed)
+        # 4) Fallback: MyMemory API (free, no key needed)
         mm_src = SUPPORTED_LANGUAGES[source_lang]["mymemory_code"]
         mm_tgt = SUPPORTED_LANGUAGES[target_lang]["mymemory_code"]
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            async with httpx.AsyncClient(timeout=4.0) as client:
                 resp = await client.get(
                     "https://api.mymemory.translated.net/get",
                     params={"q": text[:500], "langpair": f"{mm_src}|{mm_tgt}"},
@@ -206,8 +228,22 @@ class TranslatorService:
         except Exception as exc:
             logger.warning("MyMemory fallback failed for %s -> %s: %s", source_lang, target_lang, exc)
 
+        # 5) Fallback: deep-translator GoogleTranslator (skip if GTX already failed in AI mode to save latency)
+        if not (allow_ai_fallback and self._settings.has_ai_provider()):
+            try:
+                translated = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        lambda: GoogleTranslator(source=src_code, target=tgt_code).translate(text)
+                    ),
+                    timeout=4.0,
+                )
+                if translated:
+                    return translated
+            except Exception as exc:
+                logger.debug("Fallback GoogleTranslator failed for %s -> %s: %s", source_lang, target_lang, exc)
+
         # 6) Final fallback: AI literal translation when free endpoints are rate-limited on Cloud
-        if self._settings.has_ai_provider():
+        if allow_ai_fallback and self._settings.has_ai_provider():
             ai_literal = await self._translate_literal_with_ai(text, source_lang, target_lang)
             if ai_literal:
                 return ai_literal
@@ -354,6 +390,7 @@ class TranslatorService:
             '  "source_grammar_note": "giải thích ngắn bằng Tiếng Việt (hoặc \\"Câu gốc đã chuẩn ngữ pháp.\\")",\n'
             '  "targets": {\n'
             '    "<target_code>": {\n'
+            '      "normal_text": "bản dịch thông thường sát nghĩa gốc",\n'
             '      "text": "bản dịch chuẩn ngữ pháp",\n'
             '      "pinyin": "chỉ điền nếu target_code là zh-CN, còn lại null",\n'
             '      "note": "ghi chú ngắn về ngữ pháp/cách dùng tự nhiên bằng Tiếng Việt (hoặc null)"\n'
@@ -367,11 +404,18 @@ class TranslatorService:
         api_key = self._settings.gemini_api_key
         if not api_key:
             return None
-        model = self._settings.gemini_model
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model}:generateContent"
-        )
+
+        candidate_models: list[str] = []
+        for m in (
+            self._settings.gemini_model,
+            "gemini-3.1-flash-lite-preview",
+            "gemini-3-flash-preview",
+            "gemini-3.5-flash-lite",
+            "gemini-flash-lite-latest",
+        ):
+            if m and m not in candidate_models:
+                candidate_models.append(m)
+
         headers = {
             "x-goog-api-key": api_key,
             "Content-Type": "application/json",
@@ -383,19 +427,27 @@ class TranslatorService:
                 "responseMimeType": "application/json",
             },
         }
-        try:
-            async with httpx.AsyncClient(timeout=25.0) as client:
-                resp = await client.post(url, headers=headers, json=payload)
-                resp.raise_for_status()
-                data = resp.json()
-            candidates = data.get("candidates") or []
-            if not candidates:
-                return None
-            parts = candidates[0].get("content", {}).get("parts", [])
-            return "".join(part.get("text", "") for part in parts).strip()
-        except Exception as exc:
-            logger.warning("Gemini API error: %s", exc)
-            return None
+
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            for model in candidate_models:
+                url = (
+                    f"https://generativelanguage.googleapis.com/v1beta/models/"
+                    f"{model}:generateContent"
+                )
+                try:
+                    resp = await client.post(url, headers=headers, json=payload)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    candidates = data.get("candidates") or []
+                    if not candidates:
+                        continue
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    text = "".join(part.get("text", "") for part in parts).strip()
+                    if text:
+                        return text
+                except Exception as exc:
+                    logger.warning("Gemini API error (%s): %s", model, exc)
+        return None
 
     async def _call_openai(self, prompt: str) -> str | None:
         api_key = self._settings.openai_api_key
@@ -453,6 +505,7 @@ class TranslatorService:
             item = targets_raw.get(lang)
             if isinstance(item, dict) and item.get("text"):
                 normalized_targets[lang] = {
+                    "normal_text": str(item["normal_text"]).strip() if item.get("normal_text") else None,
                     "text": str(item["text"]).strip(),
                     "pinyin": str(item["pinyin"]).strip() if item.get("pinyin") else None,
                     "note": str(item["note"]).strip() if item.get("note") else None,
