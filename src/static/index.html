@@ -39,14 +39,15 @@
       <div class="settings-panel">
         <div class="panel-section-title">⚙️ Cấu hình dịch nhanh</div>
 
-        <label class="field-label" for="targetLangSelect">Ngôn ngữ đích</label>
-        <select id="targetLangSelect" class="tg-select">
-          <option value="auto">🌐 Tự động (Việt ↔ Anh &amp; Trung)</option>
-          <option value="vi">🇻🇳 Tiếng Việt</option>
-          <option value="en">🇺🇸 Tiếng Anh</option>
-          <option value="zh-CN">🇨🇳 Tiếng Trung</option>
-          <option value="all">🌍 Tất cả (Việt + Anh + Trung)</option>
-        </select>
+        <div class="lang-header-row">
+          <label class="field-label">Ngôn ngữ đích (Dịch sang)</label>
+          <button type="button" class="auto-chip active" id="targetAutoBtn">🌐 Tự động</button>
+        </div>
+        <div class="audio-lang-pills" id="targetLangPills">
+          <button type="button" class="audio-pill" data-lang="vi">🇻🇳 Việt</button>
+          <button type="button" class="audio-pill" data-lang="en">🇺🇸 Anh</button>
+          <button type="button" class="audio-pill" data-lang="zh-CN">🇨🇳 Trung</button>
+        </div>
 
         <label class="field-label" for="modeSelect">Chế độ dịch</label>
         <select id="modeSelect" class="tg-select">
@@ -55,22 +56,14 @@
           <option value="grammar">✨ Dịch chuẩn ngữ pháp</option>
         </select>
 
-        <div class="toggle-row">
-          <div>
-            <div class="toggle-title">🔊 Tự động phát âm</div>
-            <div class="toggle-sub">Tự phát MP3 sau khi dịch</div>
-          </div>
-          <label class="switch">
-            <input type="checkbox" id="autoAudioToggle" checked>
-            <span class="slider"></span>
-          </label>
+        <div class="lang-header-row">
+          <label class="field-label">Ngôn ngữ phát âm</label>
+          <button type="button" class="auto-chip active" id="audioAutoLangBtn">🌐 Tự động</button>
         </div>
-
-        <label class="field-label">Ngôn ngữ phát âm</label>
         <div class="audio-lang-pills" id="audioLangPills">
-          <button type="button" class="audio-pill active" data-lang="vi">🇻🇳 Việt</button>
-          <button type="button" class="audio-pill active" data-lang="en">🇺🇸 Anh</button>
-          <button type="button" class="audio-pill active" data-lang="zh-CN">🇨🇳 Trung</button>
+          <button type="button" class="audio-pill" data-lang="vi">🇻🇳 Việt</button>
+          <button type="button" class="audio-pill" data-lang="en">🇺🇸 Anh</button>
+          <button type="button" class="audio-pill" data-lang="zh-CN">🇨🇳 Trung</button>
         </div>
 
         <div class="audio-select-grid">
@@ -89,6 +82,17 @@
               <option value="fast">🐇 Nhanh (1.15x)</option>
             </select>
           </div>
+        </div>
+
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-title">🔊 Tự động phát MP3</div>
+            <div class="toggle-sub">Tắt = chỉ phát khi bấm 🔊 hoặc /speak</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="autoAudioToggle">
+            <span class="slider"></span>
+          </label>
         </div>
 
         <div class="toggle-row">

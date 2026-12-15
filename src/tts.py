@@ -130,6 +130,19 @@ class TTSService:
             return None
 
 
+def is_audio_lang_enabled(
+    lang_code: str,
+    *,
+    audio_lang_mode: str = "auto",
+    audio_langs: list[str] | None = None,
+) -> bool:
+    """Return True when a language is enabled for pronunciation buttons or auto-audio."""
+    if audio_lang_mode == "auto":
+        return lang_code in SUPPORTED_LANGUAGES
+    allowed = set(audio_langs) if audio_langs else set(SUPPORTED_LANGUAGES)
+    return lang_code in allowed
+
+
 def resolve_auto_audio_items(
     *,
     auto_audio: bool,
@@ -139,10 +152,13 @@ def resolve_auto_audio_items(
     corrected_source: str | None,
     mode: str,
     target_spoken_items: list[tuple[str, str]],
+    audio_lang_mode: str = "custom",
 ) -> list[tuple[str, str]]:
     """Filter target spoken items by user's audio language preference (falling back to source if needed)."""
     if not auto_audio:
         return []
+    if audio_lang_mode == "auto":
+        return [(lang, txt) for lang, txt in target_spoken_items if txt]
     allowed = set(audio_langs) if audio_langs else set(SUPPORTED_LANGUAGES)
     selected = [(lang, txt) for lang, txt in target_spoken_items if lang in allowed and txt]
     if not selected and source_lang in allowed:

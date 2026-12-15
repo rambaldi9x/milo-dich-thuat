@@ -24,4 +24,6 @@ services:
       - key: DEFAULT_MODE
         value: both
       - key: DEFAULT_AUTO_AUDIO
-        value: "true"
+        value: "false"
+      - key: DEFAULT_AUDIO_LANG_MODE
+        value: auto

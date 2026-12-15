@@ -11,9 +11,11 @@ from pathlib import Path
 from typing import Any
 
 from src.config import (
+    AUDIO_LANG_MODES,
     AUDIO_LANG_ORDER,
     AUDIO_RATE_OPTIONS,
     AUDIO_VOICE_OPTIONS,
+    SUPPORTED_LANGUAGES,
     Settings,
     TARGET_OPTIONS,
     TRANSLATION_MODES,
@@ -24,9 +26,11 @@ from src.language import normalize_audio_langs
 @dataclass
 class UserPreferences:
     target_lang: str = "auto"
+    target_langs: list[str] = field(default_factory=lambda: list(AUDIO_LANG_ORDER))
     mode: str = "both"
-    auto_audio: bool = True
+    auto_audio: bool = False
     show_notes: bool = True
+    audio_lang_mode: str = "auto"
     audio_langs: list[str] = field(default_factory=lambda: list(AUDIO_LANG_ORDER))
     audio_voice: str = "female"
     audio_rate: str = "normal"
@@ -34,10 +38,26 @@ class UserPreferences:
     def validate(self) -> None:
         if self.target_lang not in TARGET_OPTIONS:
             self.target_lang = "auto"
+        normalized_targets = normalize_audio_langs(self.target_langs)
+        self.target_langs = normalized_targets if normalized_targets else list(AUDIO_LANG_ORDER)
+        if self.target_lang in SUPPORTED_LANGUAGES:
+            self.target_langs = [self.target_lang]
+        elif self.target_lang == "all":
+            self.target_langs = list(AUDIO_LANG_ORDER)
+        elif self.target_lang == "custom":
+            if len(self.target_langs) == 1:
+                self.target_lang = self.target_langs[0]
+            elif len(self.target_langs) == len(AUDIO_LANG_ORDER):
+                self.target_lang = "all"
+
         if self.mode not in TRANSLATION_MODES:
             self.mode = "both"
+        if self.audio_lang_mode not in AUDIO_LANG_MODES:
+            self.audio_lang_mode = "auto"
         normalized_audio = normalize_audio_langs(self.audio_langs)
         self.audio_langs = normalized_audio if normalized_audio else list(AUDIO_LANG_ORDER)
+        if self.audio_lang_mode == "auto":
+            self.audio_langs = list(AUDIO_LANG_ORDER)
         if self.audio_voice not in AUDIO_VOICE_OPTIONS:
             self.audio_voice = "female"
         if self.audio_rate not in AUDIO_RATE_OPTIONS:
@@ -71,13 +91,38 @@ class UserStateStore:
                 if isinstance(raw, dict):
                     for uid, data in raw.items():
                         if isinstance(data, dict):
+                            loaded_target = str(data.get("target_lang", self._settings.default_target_lang))
+                            raw_target_langs = data.get("target_langs")
+                            if isinstance(raw_target_langs, list):
+                                target_langs_list = list(raw_target_langs)
+                            elif loaded_target in SUPPORTED_LANGUAGES:
+                                target_langs_list = [loaded_target]
+                            else:
+                                target_langs_list = list(AUDIO_LANG_ORDER)
+
                             raw_audio_langs = data.get("audio_langs", list(self._settings.default_audio_langs))
+                            audio_langs_list = (
+                                list(raw_audio_langs)
+                                if isinstance(raw_audio_langs, list)
+                                else list(self._settings.default_audio_langs)
+                            )
+                            if "audio_lang_mode" in data:
+                                audio_lang_mode = str(data["audio_lang_mode"])
+                            else:
+                                norm_loaded_audio = normalize_audio_langs(audio_langs_list)
+                                if 0 < len(norm_loaded_audio) < len(AUDIO_LANG_ORDER):
+                                    audio_lang_mode = "custom"
+                                else:
+                                    audio_lang_mode = self._settings.default_audio_lang_mode
+
                             pref = UserPreferences(
-                                target_lang=str(data.get("target_lang", self._settings.default_target_lang)),
+                                target_lang=loaded_target,
+                                target_langs=target_langs_list,
                                 mode=str(data.get("mode", self._settings.default_mode)),
                                 auto_audio=bool(data.get("auto_audio", self._settings.default_auto_audio)),
                                 show_notes=bool(data.get("show_notes", True)),
-                                audio_langs=list(raw_audio_langs) if isinstance(raw_audio_langs, list) else list(self._settings.default_audio_langs),
+                                audio_lang_mode=audio_lang_mode,
+                                audio_langs=audio_langs_list,
                                 audio_voice=str(data.get("audio_voice", self._settings.default_audio_voice)),
                                 audio_rate=str(data.get("audio_rate", self._settings.default_audio_rate)),
                             )
@@ -133,11 +178,18 @@ class UserStateStore:
     def get_prefs(self, user_id: int | str) -> UserPreferences:
         key = str(user_id)
         if key not in self._prefs:
+            default_targets = (
+                [self._settings.default_target_lang]
+                if self._settings.default_target_lang in SUPPORTED_LANGUAGES
+                else list(AUDIO_LANG_ORDER)
+            )
             pref = UserPreferences(
                 target_lang=self._settings.default_target_lang,
+                target_langs=default_targets,
                 mode=self._settings.default_mode,
                 auto_audio=self._settings.default_auto_audio,
                 show_notes=True,
+                audio_lang_mode=self._settings.default_audio_lang_mode,
                 audio_langs=list(self._settings.default_audio_langs),
                 audio_voice=self._settings.default_audio_voice,
                 audio_rate=self._settings.default_audio_rate,
@@ -152,9 +204,11 @@ class UserStateStore:
         user_id: int | str,
         *,
         target_lang: str | None = None,
+        target_langs: list[str] | None = None,
         mode: str | None = None,
         auto_audio: bool | None = None,
         show_notes: bool | None = None,
+        audio_lang_mode: str | None = None,
         audio_langs: list[str] | None = None,
         audio_voice: str | None = None,
         audio_rate: str | None = None,
@@ -162,16 +216,37 @@ class UserStateStore:
         pref = self.get_prefs(user_id)
         if target_lang is not None and target_lang in TARGET_OPTIONS:
             pref.target_lang = target_lang
+            if target_lang in SUPPORTED_LANGUAGES:
+                pref.target_langs = [target_lang]
+            elif target_lang == "all":
+                pref.target_langs = list(AUDIO_LANG_ORDER)
+        if target_langs is not None:
+            normalized_targets = normalize_audio_langs(target_langs)
+            if normalized_targets:
+                pref.target_langs = normalized_targets
+                if target_lang != "auto":
+                    if len(normalized_targets) == 1:
+                        pref.target_lang = normalized_targets[0]
+                    elif len(normalized_targets) == len(AUDIO_LANG_ORDER):
+                        pref.target_lang = "all"
+                    else:
+                        pref.target_lang = "custom"
         if mode is not None and mode in TRANSLATION_MODES:
             pref.mode = mode
         if auto_audio is not None:
             pref.auto_audio = auto_audio
         if show_notes is not None:
             pref.show_notes = show_notes
+        if audio_lang_mode is not None and audio_lang_mode in AUDIO_LANG_MODES:
+            pref.audio_lang_mode = audio_lang_mode
+            if audio_lang_mode == "auto":
+                pref.audio_langs = list(AUDIO_LANG_ORDER)
         if audio_langs is not None:
             normalized = normalize_audio_langs(audio_langs)
             if normalized:
                 pref.audio_langs = normalized
+                if audio_lang_mode != "auto":
+                    pref.audio_lang_mode = "custom"
         if audio_voice is not None and audio_voice in AUDIO_VOICE_OPTIONS:
             pref.audio_voice = audio_voice
         if audio_rate is not None and audio_rate in AUDIO_RATE_OPTIONS:
@@ -180,21 +255,39 @@ class UserStateStore:
         self._save()
         return pref
 
+    def toggle_target_lang(self, user_id: int | str, lang_code: str) -> tuple[UserPreferences, bool]:
+        """Toggle a translation target language; tapping a language in 'auto' mode starts custom selection."""
+        pref = self.get_prefs(user_id)
+        if lang_code not in AUDIO_LANG_ORDER:
+            return pref, False
+        if pref.target_lang == "auto":
+            updated = [lang_code]
+        else:
+            current = list(pref.target_langs)
+            if lang_code in current:
+                if len(current) <= 1:
+                    return pref, False
+                updated = [code for code in current if code != lang_code]
+            else:
+                updated = [code for code in AUDIO_LANG_ORDER if code in set(current) | {lang_code}]
+        return self.update_prefs(user_id, target_langs=updated), True
+
     def toggle_audio_lang(self, user_id: int | str, lang_code: str) -> tuple[UserPreferences, bool]:
         """Toggle a single pronunciation language while keeping at least one language selected."""
         pref = self.get_prefs(user_id)
-        current = list(pref.audio_langs)
         if lang_code not in AUDIO_LANG_ORDER:
             return pref, False
-        if lang_code in current:
-            if len(current) <= 1:
-                return pref, False
-            updated = [code for code in current if code != lang_code]
+        if pref.audio_lang_mode == "auto":
+            updated = [lang_code]
         else:
-            updated = [code for code in AUDIO_LANG_ORDER if code in set(current) | {lang_code}]
-        pref.audio_langs = updated
-        self._save()
-        return pref, True
+            current = list(pref.audio_langs)
+            if lang_code in current:
+                if len(current) <= 1:
+                    return pref, False
+                updated = [code for code in current if code != lang_code]
+            else:
+                updated = [code for code in AUDIO_LANG_ORDER if code in set(current) | {lang_code}]
+        return self.update_prefs(user_id, audio_lang_mode="custom", audio_langs=updated), True
 
     def register_audio_clip(self, lang_code: str, text: str) -> str:
         """Store (lang_code, text) under a deterministic short token suitable for Telegram callback_data."""

@@ -17,9 +17,11 @@
   const typingIndicator = document.getElementById("typingIndicator");
   const messageInput = document.getElementById("messageInput");
   const sendBtn = document.getElementById("sendBtn");
-  const targetLangSelect = document.getElementById("targetLangSelect");
+  const targetAutoBtn = document.getElementById("targetAutoBtn");
+  const targetLangPills = document.getElementById("targetLangPills");
   const modeSelect = document.getElementById("modeSelect");
   const autoAudioToggle = document.getElementById("autoAudioToggle");
+  const audioAutoLangBtn = document.getElementById("audioAutoLangBtn");
   const audioLangPills = document.getElementById("audioLangPills");
   const audioVoiceSelect = document.getElementById("audioVoiceSelect");
   const audioRateSelect = document.getElementById("audioRateSelect");
@@ -38,9 +40,11 @@
   let isPlayingQueue = false;
   let currentPrefs = {
     target_lang: "auto",
+    target_langs: ["vi", "en", "zh-CN"],
     mode: "both",
-    auto_audio: true,
+    auto_audio: false,
     show_notes: true,
+    audio_lang_mode: "auto",
     audio_langs: ["vi", "en", "zh-CN"],
     audio_voice: "female",
     audio_rate: "normal",
@@ -140,11 +144,29 @@
     }
   }
 
+  function formatTargetSummary(prefs) {
+    if (prefs.target_lang === "auto") return "🌐 Tự động";
+    const names = { vi: "🇻🇳 Việt", en: "🇺🇸 Anh", "zh-CN": "🇨🇳 Trung" };
+    const list = Array.isArray(prefs.target_langs) ? prefs.target_langs : [];
+    if (list.length === 3) return "🌍 Tất cả";
+    return list.map((c) => names[c] || c).join(" + ") || "🌐 Tự động";
+  }
+
   function syncPrefsUI(statusData) {
     if (!statusData || !statusData.prefs) return;
     const prefs = statusData.prefs;
     currentPrefs = { ...currentPrefs, ...prefs };
-    targetLangSelect.value = prefs.target_lang;
+    const isTargetAuto = prefs.target_lang === "auto";
+    if (targetAutoBtn) {
+      targetAutoBtn.classList.toggle("active", isTargetAuto);
+    }
+    if (targetLangPills) {
+      const selectedTargets = Array.isArray(prefs.target_langs) ? prefs.target_langs : [];
+      targetLangPills.querySelectorAll(".audio-pill").forEach((pill) => {
+        const code = pill.getAttribute("data-lang");
+        pill.classList.toggle("active", !isTargetAuto && selectedTargets.includes(code));
+      });
+    }
     modeSelect.value = prefs.mode;
     autoAudioToggle.checked = Boolean(prefs.auto_audio);
     if (showNotesToggle && typeof prefs.show_notes === "boolean") {
@@ -156,10 +178,14 @@
     if (audioRateSelect && prefs.audio_rate) {
       audioRateSelect.value = prefs.audio_rate;
     }
+    const isAudioAuto = (prefs.audio_lang_mode || "auto") === "auto";
+    if (audioAutoLangBtn) {
+      audioAutoLangBtn.classList.toggle("active", isAudioAuto);
+    }
     if (audioLangPills && Array.isArray(prefs.audio_langs)) {
       audioLangPills.querySelectorAll(".audio-pill").forEach((pill) => {
         const code = pill.getAttribute("data-lang");
-        pill.classList.toggle("active", prefs.audio_langs.includes(code));
+        pill.classList.toggle("active", !isAudioAuto && prefs.audio_langs.includes(code));
       });
     }
 
@@ -176,10 +202,12 @@
         <div>Bộ máy: ${aiLabel}</div>
         <div>${tgLabel}</div>
       `;
-      headerStatus.textContent = `bot • ${statusData.target_options[prefs.target_lang] || prefs.target_lang}`;
     }
+    headerStatus.textContent = `bot • Dịch: ${formatTargetSummary(currentPrefs)}`;
     const audioLangCount = Array.isArray(currentPrefs.audio_langs) ? currentPrefs.audio_langs.length : 3;
-    const audioBadge = currentPrefs.auto_audio ? `🔊 Đọc ${audioLangCount} ngôn ngữ` : "🔇 Bấm nút nghe";
+    const audioBadge = currentPrefs.auto_audio
+      ? (isAudioAuto ? "🔊 Tự phát (Tự động)" : `🔊 Tự phát (${audioLangCount} ngôn ngữ)`)
+      : "🔇 Bấm 🔊 để nghe";
     sidebarPreview.textContent = `${modeSelect.options[modeSelect.selectedIndex]?.text || currentPrefs.mode} • ${audioBadge}`;
   }
 
@@ -211,37 +239,67 @@
     }
   }
 
-  async function toggleAudioLang(langCode) {
-    const cur = Array.isArray(currentPrefs.audio_langs) ? [...currentPrefs.audio_langs] : ["vi", "en", "zh-CN"];
+  async function toggleTargetLang(langCode) {
+    if (currentPrefs.target_lang === "auto") {
+      return updatePrefs({ target_langs: [langCode] });
+    }
+    const cur = Array.isArray(currentPrefs.target_langs) ? [...currentPrefs.target_langs] : ["vi", "en", "zh-CN"];
     let next;
     if (cur.includes(langCode)) {
       if (cur.length <= 1) {
-        appendErrorBubble("Cần giữ ít nhất 1 ngôn ngữ phát âm (hoặc tắt Tự động phát âm).");
+        appendErrorBubble("Cần chọn ít nhất 1 ngôn ngữ đích (hoặc bấm 🌐 Tự động).");
         return null;
       }
       next = cur.filter((c) => c !== langCode);
     } else {
       next = ["vi", "en", "zh-CN"].filter((c) => c === langCode || cur.includes(c));
     }
-    return updatePrefs({ audio_langs: next });
+    return updatePrefs({ target_langs: next });
+  }
+
+  async function toggleAudioLang(langCode) {
+    if ((currentPrefs.audio_lang_mode || "auto") === "auto") {
+      return updatePrefs({ audio_lang_mode: "custom", audio_langs: [langCode] });
+    }
+    const cur = Array.isArray(currentPrefs.audio_langs) ? [...currentPrefs.audio_langs] : ["vi", "en", "zh-CN"];
+    let next;
+    if (cur.includes(langCode)) {
+      if (cur.length <= 1) {
+        appendErrorBubble("Cần giữ ít nhất 1 ngôn ngữ phát âm (hoặc bấm 🌐 Tự động).");
+        return null;
+      }
+      next = cur.filter((c) => c !== langCode);
+    } else {
+      next = ["vi", "en", "zh-CN"].filter((c) => c === langCode || cur.includes(c));
+    }
+    return updatePrefs({ audio_lang_mode: "custom", audio_langs: next });
   }
 
   function refreshCommandActionButtons(kb, prefs) {
+    const isTargetAuto = prefs.target_lang === "auto";
+    const isAudioAuto = (prefs.audio_lang_mode || "auto") === "auto";
     kb.querySelectorAll(".inline-btn").forEach((b) => {
       const kind = b.getAttribute("data-kind");
       const rawVal = b.getAttribute("data-value");
       let isActive = false;
       if (kind === "auto_audio") {
         isActive = Boolean(prefs.auto_audio) === (rawVal === "true");
+      } else if (kind === "target_lang_toggle") {
+        const selected = !isTargetAuto && Array.isArray(prefs.target_langs) && prefs.target_langs.includes(rawVal);
+        const cleanLabel = b.textContent.replace(/^(?:✅|⬜)\s*/, "");
+        b.textContent = (selected ? "✅ " : "⬜ ") + cleanLabel;
+        b.classList.toggle("active", selected);
+        return;
+      } else if (kind === "audio_lang_mode") {
+        isActive = isAudioAuto;
       } else if (kind === "audio_lang_toggle") {
-        const selected = Array.isArray(prefs.audio_langs) && prefs.audio_langs.includes(rawVal);
-        isActive = selected;
+        const selected = !isAudioAuto && Array.isArray(prefs.audio_langs) && prefs.audio_langs.includes(rawVal);
         const cleanLabel = b.textContent.replace(/^(?:✅|⬜)\s*/, "");
         b.textContent = (selected ? "✅ " : "⬜ ") + cleanLabel;
         b.classList.toggle("active", selected);
         return;
       } else if (kind === "audio_langs") {
-        isActive = Array.isArray(prefs.audio_langs) && prefs.audio_langs.length === 3;
+        isActive = !isAudioAuto && Array.isArray(prefs.audio_langs) && prefs.audio_langs.length === 3;
       } else if (kind === "audio_voice") {
         isActive = prefs.audio_voice === rawVal;
       } else if (kind === "audio_rate") {
@@ -289,9 +347,14 @@
           let updated = null;
           if (act.kind === "audio_lang_toggle") {
             updated = await toggleAudioLang(act.value);
+          } else if (act.kind === "target_lang_toggle") {
+            updated = await toggleTargetLang(act.value);
           } else {
             const patch = {};
             patch[act.kind] = act.value;
+            if (act.kind === "audio_langs") {
+              patch.audio_lang_mode = "custom";
+            }
             updated = await updatePrefs(patch);
           }
           if (updated && updated.prefs) {
@@ -398,10 +461,11 @@
     });
 
     if (data.corrected_source_audio_url) {
+      const hasCorrection = Boolean(data.corrected_source && data.corrected_source !== data.original_text);
       audioButtons.push({
-        label: `🔊 ${srcInfo.flag} Nghe câu gốc đã sửa`,
+        label: hasCorrection ? `🔊 ${srcInfo.flag} Nghe câu gốc đã sửa` : `🔊 ${srcInfo.flag} Nghe ${srcInfo.name}`,
         url: data.corrected_source_audio_url,
-        shortLabel: "Câu gốc đã sửa",
+        shortLabel: hasCorrection ? "Câu gốc đã sửa" : `${srcInfo.flag} ${srcInfo.name}`,
       });
     }
 
@@ -566,9 +630,19 @@
     messageInput.style.height = Math.min(messageInput.scrollHeight, 140) + "px";
   });
 
-  targetLangSelect.addEventListener("change", () => updatePrefs({ target_lang: targetLangSelect.value }));
+  if (targetAutoBtn) {
+    targetAutoBtn.addEventListener("click", () => updatePrefs({ target_lang: "auto" }));
+  }
+  if (targetLangPills) {
+    targetLangPills.querySelectorAll(".audio-pill").forEach((pill) => {
+      pill.addEventListener("click", () => toggleTargetLang(pill.getAttribute("data-lang")));
+    });
+  }
   modeSelect.addEventListener("change", () => updatePrefs({ mode: modeSelect.value }));
   autoAudioToggle.addEventListener("change", () => updatePrefs({ auto_audio: autoAudioToggle.checked }));
+  if (audioAutoLangBtn) {
+    audioAutoLangBtn.addEventListener("click", () => updatePrefs({ audio_lang_mode: "auto", audio_langs: ["vi", "en", "zh-CN"] }));
+  }
   if (audioVoiceSelect) {
     audioVoiceSelect.addEventListener("change", () => updatePrefs({ audio_voice: audioVoiceSelect.value }));
   }

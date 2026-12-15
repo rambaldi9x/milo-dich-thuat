@@ -7,7 +7,7 @@ Chatbot **TeleWeb** (giao diện web phong cách Telegram Web) và **Telegram Bo
 1. **💬 Giao diện TeleWeb trực quan**: Chạy ngay trên trình duyệt tại `http://127.0.0.1:8765` (không cần Telegram token vẫn dùng đầy đủ mọi tính năng, hỗ trợ Sáng/Tối, nút bấm nhanh và phát âm thanh ngay trong khung chat).
 2. **⚡ Dịch thông thường**: Dịch nhanh, sát nghĩa gốc.
 3. **✨ Dịch chuẩn ngữ pháp**: Tự động kiểm tra & sửa lỗi ngữ pháp câu gốc (kèm gạch bỏ lỗi sai `<s>` và khung `code` chạm để sao chép), dịch lại tự nhiên và chuẩn ngữ pháp, kèm Pinyin (cho Tiếng Trung) và ghi chú ngữ pháp bằng Tiếng Việt.
-4. **🔊 Tùy chỉnh ngôn ngữ phát âm, giọng đọc & Voice Note**: Chọn riêng ngôn ngữ muốn phát âm (Việt / Anh / Trung), chọn **giọng Nữ/Nam** và **tốc độ (Chậm/Chuẩn/Nhanh)** qua `/audio` hoặc sidebar TeleWeb; hỗ trợ `/speak [vi|en|zh] <câu>` để đọc trực tiếp, nút **🔊 Nghe** bền vững theo phiên, và **tin nhắn thoại (Voice)** để chép lời + sửa ngữ pháp + dịch.
+4. **🔊 Chọn linh hoạt ngôn ngữ dịch & phát âm theo yêu cầu**: Bật/tắt linh hoạt từng ngôn ngữ (**Việt / Anh / Trung**) kèm nút **🌐 Tự động** cho cả phần **Dịch** (`/lang`) và **Phát âm** (`/audio`). Mặc định **không tự gửi file MP3** sau mỗi tin nhắn dịch để giữ khung chat gọn gàng — chỉ phát âm khi bạn bấm nút **🔊**, gõ `/speak [vi|en|zh] <câu>`, hoặc chủ động bật lại tự động phát; hỗ trợ giọng Nữ/Nam, tốc độ Chậm/Chuẩn/Nhanh và nhận **tin nhắn thoại (Voice)**.
 5. **🔄 Đổi chế độ tại chỗ & Inline Mode**: Chuyển nhanh `⚡ Thường` / `✨ Chuẩn` / `🔄 Cả hai` / `🙈 Ẩn ghi chú` ngay dưới mỗi tin nhắn; hỗ trợ gõ `@milo_dich_thuat_2026_bot <câu>` ngay trong bất kỳ khung chat nào trên Telegram Web.
 
 ---
@@ -85,9 +85,9 @@ Dự án đã cấu hình sẵn để chạy ổn định trên Cloud (không c�
 - `/dich [vi|en|zh] <câu>` — Dịch nhanh câu hoặc Reply vào tin nhắn cần dịch (hỗ trợ cả trong nhóm)
 - `/fix <câu>` — Sửa lỗi ngữ pháp & dịch chuẩn (hoặc Reply rồi gõ `/fix`)
 - `/speak [vi|en|zh] <câu>` — Phát âm trực tiếp văn bản theo ngôn ngữ chọn (hoặc Reply rồi gõ `/speak`)
-- `/lang` — Chọn ngôn ngữ đích (`Tự động`, `Tiếng Việt`, `Tiếng Anh`, `Tiếng Trung`, `Tất cả`)
+- `/lang [auto|all|vi,en|...]` — Bật/tắt linh hoạt từng ngôn ngữ đích (Việt / Anh / Trung) hoặc chọn Tự động
 - `/mode` — Chọn chế độ (`Dịch thông thường`, `Dịch chuẩn ngữ pháp`, `Cả hai chế độ`)
-- `/audio [on|off|vi|en|zh|all|female|male|slow|normal|fast]` — Chọn ngôn ngữ phát âm, giọng đọc (Nữ/Nam), tốc độ & bật/tắt tự động phát
+- `/audio [auto|all|vi,zh|male|slow|on|off]` — Chọn ngôn ngữ phát âm, giọng đọc (Nữ/Nam), tốc độ & bật/tắt tự động gửi MP3 (mặc định tắt)
 - `/status` — Xem cấu hình hiện tại
 - `/help` — Hướng dẫn sử dụng
 - **Kế hoạch kiểm thử**: Xem chi tiết tại [docs/TEST_PLAN.md](docs/TEST_PLAN.md)

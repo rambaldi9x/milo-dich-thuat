@@ -22,10 +22,10 @@ from src.translator import (
     TranslatorService,
     _languagetool_fix_english,
 )
-from src.tts import TTSService, resolve_auto_audio_items
+from src.tts import TTSService, is_audio_lang_enabled, resolve_auto_audio_items
 
 
-def make_settings(tmp_path: Path, *, gemini_api_key: str = "") -> Settings:
+def make_settings(tmp_path: Path, *, gemini_api_key: str = "", default_auto_audio: bool = False) -> Settings:
     return Settings(
         telegram_bot_token="123456:TEST_TOKEN",
         translation_provider="gemini",
@@ -36,7 +36,7 @@ def make_settings(tmp_path: Path, *, gemini_api_key: str = "") -> Settings:
         openai_model="gpt-4o-mini",
         default_target_lang="auto",
         default_mode="both",
-        default_auto_audio=True,
+        default_auto_audio=default_auto_audio,
         data_dir=tmp_path / "data",
     )
 
@@ -111,24 +111,47 @@ def test_user_state_persistence_and_deterministic_caches(tmp_path: Path):
 
     prefs = store.get_prefs(1001)
     assert prefs.target_lang == "auto"
+    assert prefs.target_langs == ["vi", "en", "zh-CN"]
     assert prefs.mode == "both"
-    assert prefs.auto_audio is True
+    assert prefs.auto_audio is False
     assert prefs.show_notes is True
 
+    assert prefs.audio_lang_mode == "auto"
     assert prefs.audio_langs == ["vi", "en", "zh-CN"]
     assert prefs.audio_voice == "female"
     assert prefs.audio_rate == "normal"
+
+    # Toggle target languages flexibly from 'auto' -> ['vi'] -> ['vi', 'en'] -> ['en']
+    p_t1, ch_t1 = store.toggle_target_lang(1001, "vi")
+    assert ch_t1 is True
+    assert p_t1.target_lang == "vi"
+    assert p_t1.target_langs == ["vi"]
+
+    p_t2, ch_t2 = store.toggle_target_lang(1001, "en")
+    assert ch_t2 is True
+    assert p_t2.target_lang == "custom"
+    assert p_t2.target_langs == ["vi", "en"]
+
+    p_t3, ch_t3 = store.toggle_target_lang(1001, "vi")
+    assert ch_t3 is True
+    assert p_t3.target_lang == "en"
+    assert p_t3.target_langs == ["en"]
+
+    p_t4, ch_t4 = store.toggle_target_lang(1001, "en")
+    assert ch_t4 is False
+    assert p_t4.target_langs == ["en"]
 
     store.update_prefs(
         1001,
         target_lang="zh-CN",
         mode="grammar",
-        auto_audio=False,
+        auto_audio=True,
         show_notes=False,
         audio_langs=["en", "zh-CN"],
         audio_voice="male",
         audio_rate="slow",
     )
+    assert store.get_prefs(1001).audio_lang_mode == "custom"
     pref_toggled, changed = store.toggle_audio_lang(1001, "zh-CN")
     assert changed is True
     assert pref_toggled.audio_langs == ["en"]
@@ -151,9 +174,11 @@ def test_user_state_persistence_and_deterministic_caches(tmp_path: Path):
     reloaded = UserStateStore(settings)
     prefs2 = reloaded.get_prefs(1001)
     assert prefs2.target_lang == "zh-CN"
+    assert prefs2.target_langs == ["zh-CN"]
     assert prefs2.mode == "grammar"
-    assert prefs2.auto_audio is False
+    assert prefs2.auto_audio is True
     assert prefs2.show_notes is False
+    assert prefs2.audio_lang_mode == "custom"
     assert prefs2.audio_langs == ["en"]
     assert prefs2.audio_voice == "male"
     assert prefs2.audio_rate == "slow"
@@ -430,13 +455,15 @@ async def test_bot_commands_callbacks_placeholder_and_inline_mode_switch(tmp_pat
         mode_callback = next(c for c in all_callbacks if c.startswith("msg_mode:") and c.endswith(":normal"))
         notes_callback = next(c for c in all_callbacks if c.startswith("msg_notes:"))
 
-        upd_txt.message.reply_audio.assert_awaited_once()
-        mock_tts.assert_awaited_once_with("他回家了。", "zh-CN")
+        # Default auto_audio=False -> NO automatic MP3 after translation
+        upd_txt.message.reply_audio.assert_not_awaited()
+        mock_tts.assert_not_awaited()
 
-        # Click inline TTS button
+        # Click inline TTS button -> generates and sends MP3 on demand
         upd_tts_cb, _ = make_bot_update(callback_data=tts_callback)
         await bot.handle_callback(upd_tts_cb, ctx)
         upd_tts_cb.message.reply_audio.assert_awaited_once()
+        mock_tts.assert_awaited_once_with("他回家了。", "zh-CN")
 
         # Click inline mode switch -> normal
         upd_mode_cb, _ = make_bot_update(callback_data=mode_callback)
@@ -660,6 +687,17 @@ async def test_user_scoped_message_context_and_parallel_auto_audio(tmp_path: Pat
             TargetTranslation(target_lang="zh-CN", normal_text="你好", grammar_text="你好。"),
         ],
     )
+    # By default auto_audio=False -> 0 MP3 sent automatically; when user enables auto_audio=True -> parallel synthesis
+    upd_multi_default, _ = make_bot_update("Xin chào", user_id=304)
+    with (
+        patch.object(bot.translator, "translate", new=AsyncMock(return_value=multi_res)),
+        patch.object(bot.tts, "synthesize", new=AsyncMock()) as mock_tts_default,
+    ):
+        await bot.handle_text(upd_multi_default, ctx)
+    mock_tts_default.assert_not_awaited()
+    upd_multi_default.message.reply_audio.assert_not_awaited()
+
+    bot.state.update_prefs(303, auto_audio=True)
     upd_multi, _ = make_bot_update("Xin chào", user_id=303)
     with (
         patch.object(bot.translator, "translate", new=AsyncMock(return_value=multi_res)),
@@ -749,7 +787,22 @@ async def test_tts_voice_gender_rate_and_audio_lang_filter():
     assert res_slow == b"GTTS_SLOW"
     mock_gtts.assert_awaited_once_with("Chậm lại", "vi", slow=True)
 
-    # resolve_auto_audio_items filters targets and falls back to corrected source when only source lang is enabled
+    assert is_audio_lang_enabled("zh-CN", audio_lang_mode="auto", audio_langs=["en"]) is True
+    assert is_audio_lang_enabled("zh-CN", audio_lang_mode="custom", audio_langs=["en"]) is False
+    assert is_audio_lang_enabled("en", audio_lang_mode="custom", audio_langs=["en"]) is True
+
+    # resolve_auto_audio_items respects audio_lang_mode ('auto' vs 'custom')
+    assert resolve_auto_audio_items(
+        auto_audio=True,
+        audio_langs=["en"],
+        source_lang="vi",
+        original_text="Xin chào",
+        corrected_source=None,
+        mode="both",
+        target_spoken_items=[("en", "Hello."), ("zh-CN", "你好。")],
+        audio_lang_mode="auto",
+    ) == [("en", "Hello."), ("zh-CN", "你好。")]
+
     assert resolve_auto_audio_items(
         auto_audio=True,
         audio_langs=["en"],
@@ -777,11 +830,26 @@ async def test_bot_audio_lang_selection_callbacks_and_speak_command(tmp_path: Pa
     bot = MiloTranslatorBot(settings)
     ctx = SimpleNamespace(args=[], bot=SimpleNamespace(id=999, username="milo_bot"))
 
-    # /audio with CLI args updates audio_langs, voice, and rate
+    # /lang flexible selection via CLI and inline callbacks
+    ctx_lang_args = SimpleNamespace(args=["vi,en"], bot=ctx.bot)
+    upd_lang, _ = make_bot_update("/lang vi,en", user_id=505)
+    await bot.cmd_lang(upd_lang, ctx_lang_args)
+    assert bot.state.get_prefs(505).target_lang == "custom"
+    assert bot.state.get_prefs(505).target_langs == ["vi", "en"]
+
+    await bot.handle_callback(make_bot_update(callback_data="toggle_target_lang:zh-CN", user_id=505)[0], ctx)
+    assert bot.state.get_prefs(505).target_lang == "all"
+    assert bot.state.get_prefs(505).target_langs == ["vi", "en", "zh-CN"]
+
+    await bot.handle_callback(make_bot_update(callback_data="set_lang:auto", user_id=505)[0], ctx)
+    assert bot.state.get_prefs(505).target_lang == "auto"
+
+    # /audio with CLI args updates audio_lang_mode, audio_langs, voice, and rate
     ctx_args = SimpleNamespace(args=["en", "male", "slow"], bot=ctx.bot)
     upd_audio, _ = make_bot_update("/audio en male slow", user_id=505)
     await bot.cmd_audio(upd_audio, ctx_args)
     prefs = bot.state.get_prefs(505)
+    assert prefs.audio_lang_mode == "custom"
     assert prefs.audio_langs == ["en"]
     assert prefs.audio_voice == "male"
     assert prefs.audio_rate == "slow"
@@ -803,14 +871,20 @@ async def test_bot_audio_lang_selection_callbacks_and_speak_command(tmp_path: Pa
     assert upd_toggle_last.callback_query.answer.call_args.kwargs.get("show_alert") is True
     assert bot.state.get_prefs(505).audio_langs == ["zh-CN"]
 
-    # Set voice=female, rate=normal, langs=en for translation filtering test
+    # Auto pronunciation mode & explicit all mode
+    await bot.handle_callback(make_bot_update(callback_data="set_audio_langs:auto", user_id=505)[0], ctx)
+    assert bot.state.get_prefs(505).audio_lang_mode == "auto"
+
     await bot.handle_callback(make_bot_update(callback_data="set_audio_voice:female", user_id=505)[0], ctx)
     await bot.handle_callback(make_bot_update(callback_data="set_audio_rate:fast", user_id=505)[0], ctx)
     await bot.handle_callback(make_bot_update(callback_data="set_audio_langs:all", user_id=505)[0], ctx)
+    assert bot.state.get_prefs(505).audio_lang_mode == "custom"
     assert bot.state.get_prefs(505).audio_langs == ["vi", "en", "zh-CN"]
 
-    # Restrict audio_langs to ["en"] -> translating VI -> (EN + ZH) sends ONLY EN audio
-    bot.state.update_prefs(505, audio_langs=["en"], audio_voice="male", audio_rate="slow")
+    # With auto_audio=False (default) and audio_langs=['en']:
+    # 1) No MP3 auto-sent after translation
+    # 2) Inline keyboard shows ONLY 🔊 EN button (not ZH)
+    bot.state.update_prefs(505, auto_audio=False, audio_lang_mode="custom", audio_langs=["en"], audio_voice="male", audio_rate="slow")
     multi_res = TranslationResult(
         source_lang="vi",
         original_text="Xin chào",
@@ -819,16 +893,32 @@ async def test_bot_audio_lang_selection_callbacks_and_speak_command(tmp_path: Pa
             TargetTranslation(target_lang="zh-CN", normal_text="你好", grammar_text="你好。"),
         ],
     )
-    upd_txt, _ = make_bot_update("Xin chào", user_id=505)
+    upd_txt, ph_txt = make_bot_update("Xin chào", user_id=505)
     with (
         patch.object(bot.translator, "translate", new=AsyncMock(return_value=multi_res)),
-        patch.object(bot.tts, "synthesize", new=AsyncMock(return_value=b"MP3_EN_ONLY")) as mock_tts,
+        patch.object(bot.tts, "synthesize", new=AsyncMock(return_value=b"MP3_EN_ONLY")) as mock_tts_off,
     ):
         await bot.handle_text(upd_txt, ctx)
-    mock_tts.assert_awaited_once_with("Hello.", "en", voice_gender="male", rate="slow")
-    assert upd_txt.message.reply_audio.await_count == 1
+    mock_tts_off.assert_not_awaited()
+    upd_txt.message.reply_audio.assert_not_awaited()
+    markup = ph_txt.edit_text.call_args.kwargs["reply_markup"]
+    tts_buttons = [btn.text for row in markup.inline_keyboard for btn in row if btn.callback_data.startswith("tts:")]
+    assert len(tts_buttons) == 1
+    assert "Tiếng Anh" in tts_buttons[0]
 
-    # /speak command pronounces explicit language or replied message
+    # When auto_audio=True is explicitly enabled, only EN MP3 is auto-sent
+    bot.state.update_prefs(505, auto_audio=True)
+    upd_txt_on, _ = make_bot_update("Xin chào", user_id=505)
+    with (
+        patch.object(bot.translator, "translate", new=AsyncMock(return_value=multi_res)),
+        patch.object(bot.tts, "synthesize", new=AsyncMock(return_value=b"MP3_EN_ONLY")) as mock_tts_on,
+    ):
+        await bot.handle_text(upd_txt_on, ctx)
+    mock_tts_on.assert_awaited_once_with("Hello.", "en", voice_gender="male", rate="slow")
+    assert upd_txt_on.message.reply_audio.await_count == 1
+
+    # /speak command pronounces explicit language on demand even when auto_audio=False
+    bot.state.update_prefs(505, auto_audio=False)
     upd_speak, _ = make_bot_update("/speak zh 你好世界", user_id=505)
     ctx_speak = SimpleNamespace(args=["zh", "你好世界"], bot=ctx.bot)
     with patch.object(bot.tts, "synthesize", new=AsyncMock(return_value=b"MP3_ZH_SPEAK")) as mock_speak_tts:

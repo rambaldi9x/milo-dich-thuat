@@ -279,6 +279,40 @@ html, body {
   border-color: var(--accent);
 }
 
+.lang-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.lang-header-row .field-label {
+  margin: 0;
+}
+
+.auto-chip {
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.auto-chip:hover {
+  border-color: var(--accent);
+}
+
+.auto-chip.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
 .audio-select-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;

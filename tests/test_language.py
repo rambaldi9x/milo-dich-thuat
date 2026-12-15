@@ -3,9 +3,11 @@
 from src.language import (
     detect_language,
     format_audio_langs_label,
+    format_target_langs_label,
     normalize_audio_langs,
     normalize_lang_code,
     parse_audio_command_args,
+    parse_lang_command_args,
     parse_translation_command_args,
     resolve_target_languages,
 )
@@ -45,15 +47,20 @@ def test_resolve_targets_auto():
     assert resolve_target_languages("zh-CN", "auto") == ["vi"]
 
 
-def test_resolve_targets_specific_and_all():
+def test_resolve_targets_specific_custom_and_all():
     assert resolve_target_languages("vi", "en") == ["en"]
     assert resolve_target_languages("en", "en") == ["vi", "zh-CN"]
     assert resolve_target_languages("vi", "all") == ["en", "zh-CN"]
+    assert resolve_target_languages("zh-CN", "custom", ["vi", "en"]) == ["vi", "en"]
+    assert resolve_target_languages("vi", "custom", ["vi", "en"]) == ["en"]
+    assert resolve_target_languages("en", "custom", ["en"]) == ["vi", "zh-CN"]
+    assert resolve_target_languages("vi", "en,zh-CN") == ["en", "zh-CN"]
 
 
 def test_parse_translation_command_args():
     assert parse_translation_command_args("zh Xin chào") == ("zh-CN", "Xin chào")
     assert parse_translation_command_args("EN hello world") == ("en", "hello world")
+    assert parse_translation_command_args("en,zh Xin chào") == ("en,zh-CN", "Xin chào")
     assert parse_translation_command_args("he go home") == (None, "he go home")
     assert parse_translation_command_args("vi") == ("vi", "")
     assert parse_translation_command_args("   ") == (None, "")
@@ -74,17 +81,35 @@ def test_audio_language_normalization_and_command_args():
     assert normalize_audio_langs("") == []
 
     assert "Tất cả" in format_audio_langs_label(["vi", "en", "zh-CN"])
+    assert "Tự động" in format_audio_langs_label(["vi", "en", "zh-CN"], "auto")
     assert "Tiếng Anh" in format_audio_langs_label(["en"])
+    assert "Tự động" in format_target_langs_label("auto", ["vi", "en", "zh-CN"])
+    assert "Tiếng Việt • 🇺🇸 Tiếng Anh" in format_target_langs_label("custom", ["vi", "en"])
+
+    assert parse_lang_command_args("") == {}
+    assert parse_lang_command_args("auto") == {"target_lang": "auto"}
+    assert parse_lang_command_args("all") == {"target_lang": "all", "target_langs": ["vi", "en", "zh-CN"]}
+    assert parse_lang_command_args("vi,en") == {"target_lang": "custom", "target_langs": ["vi", "en"]}
+    assert parse_lang_command_args("zh") == {"target_lang": "zh-CN", "target_langs": ["zh-CN"]}
+    assert parse_lang_command_args("auto en") is None
+    assert parse_lang_command_args("invalid_xyz") is None
 
     assert parse_audio_command_args("") == {}
+    assert parse_audio_command_args("auto") == {
+        "audio_lang_mode": "auto",
+        "audio_langs": ["vi", "en", "zh-CN"],
+    }
     assert parse_audio_command_args("en male slow") == {
+        "audio_lang_mode": "custom",
         "audio_langs": ["en"],
         "audio_voice": "male",
         "audio_rate": "slow",
     }
     assert parse_audio_command_args("off") == {"auto_audio": False}
     assert parse_audio_command_args("vi,zh on") == {
+        "audio_lang_mode": "custom",
         "audio_langs": ["vi", "zh-CN"],
         "auto_audio": True,
     }
+    assert parse_audio_command_args("auto en") is None
     assert parse_audio_command_args("invalid_xyz") is None

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import shutil
 import sys
 from pathlib import Path
 
@@ -141,50 +142,71 @@ async def run_verification() -> int:
     if handler_count < 7:
         failures.append(f"Số lượng Telegram handlers ít hơn dự kiến: {handler_count}")
 
-    # 4. Test TeleWeb server endpoints end-to-end (including audio language selection & /speak)
-    teleweb = TeleWebApp(settings, translator=translator, tts=tts)
+    # 4. Test TeleWeb server endpoints end-to-end (flexible target & audio language selection, no auto MP3 by default, /speak)
+    verify_data_dir = ROOT_DIR / ".cache" / "verify_teleweb_data"
+    if verify_data_dir.exists():
+        shutil.rmtree(verify_data_dir, ignore_errors=True)
+    verify_settings = dataclasses.replace(settings, data_dir=verify_data_dir)
+    teleweb = TeleWebApp(verify_settings, translator=translator, tts=tts)
     web_app = teleweb.build_aiohttp_app()
-    async with TestClient(TestServer(web_app)) as client:
-        r_idx = await client.get("/")
-        r_health = await client.get("/api/health")
-        r_prefs = await client.post(
-            "/api/prefs",
-            json={
-                "session_id": "verify",
-                "audio_langs": ["en"],
-                "audio_voice": "male",
-                "audio_rate": "slow",
-            },
-        )
-        r_chat = await client.post("/api/chat", json={"message": "Xin chào bạn", "session_id": "verify"})
-        chat_data = await r_chat.json() if r_chat.status == 200 else {}
-        audio_ok = False
-        audio_filter_ok = len(chat_data.get("auto_audio_urls") or []) == 1
-        audio_url = (chat_data.get("translations") or [{}])[0].get("audio_url")
-        if audio_url:
-            r_aud = await client.get(audio_url)
-            aud_bytes = await r_aud.read()
-            audio_ok = r_aud.status == 200 and _is_mp3_bytes(aud_bytes)
+    try:
+        async with TestClient(TestServer(web_app)) as client:
+            r_idx = await client.get("/")
+            r_health = await client.get("/api/health")
+            r_status = await client.get("/api/status?session_id=verify")
+            status_data = await r_status.json() if r_status.status == 200 else {}
+            no_auto_mp3_default = status_data.get("prefs", {}).get("auto_audio") is False
 
-        r_speak = await client.post("/api/chat", json={"message": "/speak zh 你好", "session_id": "verify"})
-        speak_data = await r_speak.json() if r_speak.status == 200 else {}
-        speak_ok = r_speak.status == 200 and speak_data.get("type") == "speak" and bool(speak_data.get("audio_url"))
+            r_prefs = await client.post(
+                "/api/prefs",
+                json={
+                    "session_id": "verify",
+                    "target_langs": ["en", "zh-CN"],
+                    "audio_langs": ["en"],
+                    "audio_voice": "male",
+                    "audio_rate": "slow",
+                },
+            )
+            r_chat = await client.post("/api/chat", json={"message": "Xin chào bạn", "session_id": "verify"})
+            chat_data = await r_chat.json() if r_chat.status == 200 else {}
+            translations = chat_data.get("translations") or []
+            audio_ok = False
+            no_auto_mp3_chat = len(chat_data.get("auto_audio_urls") or []) == 0
+            audio_filter_ok = (
+                len(translations) == 2
+                and bool(translations[0].get("audio_url"))
+                and translations[1].get("audio_url") is None
+            )
+            audio_url = translations[0].get("audio_url") if translations else None
+            if audio_url:
+                r_aud = await client.get(audio_url)
+                aud_bytes = await r_aud.read()
+                audio_ok = r_aud.status == 200 and _is_mp3_bytes(aud_bytes)
 
-        print(
-            f"\n[TeleWeb] index={r_idx.status}, health={r_health.status}, prefs={r_prefs.status}, "
-            f"chat={r_chat.status}, audio_filter={'OK' if audio_filter_ok else 'THẤT BẠI'}, "
-            f"audio_mp3={'OK' if audio_ok else 'THẤT BẠI'}, speak={'OK' if speak_ok else 'THẤT BẠI'}"
-        )
-        if (
-            r_idx.status != 200
-            or r_health.status != 200
-            or r_prefs.status != 200
-            or r_chat.status != 200
-            or not audio_filter_ok
-            or not audio_ok
-            or not speak_ok
-        ):
-            failures.append("Kiểm tra endpoint TeleWeb thất bại")
+            r_speak = await client.post("/api/chat", json={"message": "/speak zh 你好", "session_id": "verify"})
+            speak_data = await r_speak.json() if r_speak.status == 200 else {}
+            speak_ok = r_speak.status == 200 and speak_data.get("type") == "speak" and bool(speak_data.get("audio_url"))
+
+            print(
+                f"\n[TeleWeb] index={r_idx.status}, health={r_health.status}, prefs={r_prefs.status}, "
+                f"chat={r_chat.status}, no_auto_mp3={'OK' if (no_auto_mp3_default and no_auto_mp3_chat) else 'THẤT BẠI'}, "
+                f"audio_filter={'OK' if audio_filter_ok else 'THẤT BẠI'}, "
+                f"audio_mp3={'OK' if audio_ok else 'THẤT BẠI'}, speak={'OK' if speak_ok else 'THẤT BẠI'}"
+            )
+            if (
+                r_idx.status != 200
+                or r_health.status != 200
+                or r_prefs.status != 200
+                or r_chat.status != 200
+                or not no_auto_mp3_default
+                or not no_auto_mp3_chat
+                or not audio_filter_ok
+                or not audio_ok
+                or not speak_ok
+            ):
+                failures.append("Kiểm tra endpoint TeleWeb thất bại")
+    finally:
+        shutil.rmtree(verify_data_dir, ignore_errors=True)
 
     if failures:
         print("\n[KẾT QUẢ] CÓ LỖI:")

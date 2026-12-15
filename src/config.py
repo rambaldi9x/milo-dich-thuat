@@ -47,6 +47,7 @@ TARGET_OPTIONS: dict[str, str] = {
     "en": "🇺🇸 Tiếng Anh",
     "zh-CN": "🇨🇳 Tiếng Trung",
     "all": "🌍 Tất cả (Việt + Anh + Trung)",
+    "custom": "🎯 Ngôn ngữ tự chọn",
 }
 
 TRANSLATION_MODES: dict[str, str] = {
@@ -55,7 +56,9 @@ TRANSLATION_MODES: dict[str, str] = {
     "both": "🔄 Cả hai chế độ",
 }
 
-AUDIO_LANG_ORDER: tuple[str, ...] = ("vi", "en", "zh-CN")
+LANG_ORDER: tuple[str, ...] = ("vi", "en", "zh-CN")
+AUDIO_LANG_ORDER: tuple[str, ...] = LANG_ORDER
+AUDIO_LANG_MODES: tuple[str, ...] = ("auto", "custom")
 
 AUDIO_VOICE_OPTIONS: dict[str, str] = {
     "female": "👩 Giọng nữ",
@@ -127,6 +130,7 @@ class Settings:
     default_auto_audio: bool
     data_dir: Path
     default_audio_langs: tuple[str, ...] = AUDIO_LANG_ORDER
+    default_audio_lang_mode: str = "auto"
     default_audio_voice: str = "female"
     default_audio_rate: str = "normal"
     web_host: str = "127.0.0.1"
@@ -139,17 +143,20 @@ class Settings:
     @classmethod
     def from_env(cls) -> "Settings":
         default_target = os.getenv("DEFAULT_TARGET_LANG", "auto").strip()
-        if default_target not in TARGET_OPTIONS:
+        if default_target not in {"auto", "vi", "en", "zh-CN", "all"}:
             default_target = "auto"
 
         default_mode = os.getenv("DEFAULT_MODE", "both").strip().lower()
         if default_mode not in TRANSLATION_MODES:
             default_mode = "both"
 
-        auto_audio_raw = os.getenv("DEFAULT_AUTO_AUDIO", "true").strip().lower()
+        auto_audio_raw = os.getenv("DEFAULT_AUTO_AUDIO", "false").strip().lower()
         default_auto_audio = auto_audio_raw in {"1", "true", "yes", "on"}
 
         default_audio_langs = parse_audio_langs_env(os.getenv("DEFAULT_AUDIO_LANGS", "all"))
+        default_audio_lang_mode = os.getenv("DEFAULT_AUDIO_LANG_MODE", "auto").strip().lower()
+        if default_audio_lang_mode not in AUDIO_LANG_MODES:
+            default_audio_lang_mode = "auto"
         default_audio_voice = os.getenv("DEFAULT_AUDIO_VOICE", "female").strip().lower()
         if default_audio_voice not in AUDIO_VOICE_OPTIONS:
             default_audio_voice = "female"
@@ -195,6 +202,7 @@ class Settings:
             default_auto_audio=default_auto_audio,
             data_dir=data_dir,
             default_audio_langs=default_audio_langs,
+            default_audio_lang_mode=default_audio_lang_mode,
             default_audio_voice=default_audio_voice,
             default_audio_rate=default_audio_rate,
             web_host=web_host,

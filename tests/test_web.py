@@ -22,7 +22,7 @@ def make_web_settings(tmp_path: Path) -> Settings:
         openai_model="gpt-4o-mini",
         default_target_lang="auto",
         default_mode="both",
-        default_auto_audio=True,
+        default_auto_audio=False,
         data_dir=tmp_path / "data",
         web_host="127.0.0.1",
         web_port=8765,
@@ -40,6 +40,8 @@ async def test_teleweb_index_health_and_prefs(tmp_path: Path):
         html_body = await resp_index.text()
         assert "Milo Dịch Thuật" in html_body
         assert "TeleWeb" in html_body
+        assert "targetLangPills" in html_body
+        assert "audioAutoLangBtn" in html_body
 
         resp_health = await client.get("/api/health")
         assert resp_health.status == 200
@@ -49,8 +51,10 @@ async def test_teleweb_index_health_and_prefs(tmp_path: Path):
         assert resp_status.status == 200
         status_data = await resp_status.json()
         assert status_data["prefs"]["target_lang"] == "auto"
+        assert status_data["prefs"]["target_langs"] == ["vi", "en", "zh-CN"]
         assert status_data["prefs"]["mode"] == "both"
-        assert status_data["prefs"]["auto_audio"] is True
+        assert status_data["prefs"]["auto_audio"] is False
+        assert status_data["prefs"]["audio_lang_mode"] == "auto"
         assert status_data["prefs"]["audio_langs"] == ["vi", "en", "zh-CN"]
         assert status_data["prefs"]["audio_voice"] == "female"
         assert status_data["prefs"]["audio_rate"] == "normal"
@@ -59,9 +63,9 @@ async def test_teleweb_index_health_and_prefs(tmp_path: Path):
             "/api/prefs",
             json={
                 "session_id": "abc123",
-                "target_lang": "zh-CN",
+                "target_langs": ["vi", "en"],
                 "mode": "grammar",
-                "auto_audio": False,
+                "auto_audio": True,
                 "show_notes": False,
                 "audio_langs": ["en", "zh"],
                 "audio_voice": "male",
@@ -71,10 +75,12 @@ async def test_teleweb_index_health_and_prefs(tmp_path: Path):
         assert resp_prefs.status == 200
         updated = await resp_prefs.json()
         assert updated["prefs"] == {
-            "target_lang": "zh-CN",
+            "target_lang": "custom",
+            "target_langs": ["vi", "en"],
             "mode": "grammar",
-            "auto_audio": False,
+            "auto_audio": True,
             "show_notes": False,
+            "audio_lang_mode": "custom",
             "audio_langs": ["en", "zh-CN"],
             "audio_voice": "male",
             "audio_rate": "slow",
@@ -82,8 +88,12 @@ async def test_teleweb_index_health_and_prefs(tmp_path: Path):
 
         resp_bad = await client.post("/api/prefs", json={"target_lang": "invalid"})
         assert resp_bad.status == 400
+        resp_bad_targets = await client.post("/api/prefs", json={"target_langs": []})
+        assert resp_bad_targets.status == 400
         resp_bad_audio = await client.post("/api/prefs", json={"audio_langs": []})
         assert resp_bad_audio.status == 400
+        resp_bad_audio_mode = await client.post("/api/prefs", json={"audio_lang_mode": "invalid"})
+        assert resp_bad_audio_mode.status == 400
         resp_bad_voice = await client.post("/api/prefs", json={"audio_voice": "robot"})
         assert resp_bad_voice.status == 400
 
@@ -118,17 +128,18 @@ async def test_teleweb_chat_commands_translation_and_cached_audio(tmp_path: Path
         assert d_start["type"] == "command"
         assert d_start["command"] == "start"
 
-        # Command /lang vi
-        r_lang = await client.post("/api/chat", json={"message": "/lang vi", "session_id": "u1"})
+        # Command /lang vi,en -> flexible multi-target selection
+        r_lang = await client.post("/api/chat", json={"message": "/lang vi,en", "session_id": "u1"})
         assert r_lang.status == 200
         d_lang = await r_lang.json()
-        assert d_lang["prefs"]["target_lang"] == "vi"
+        assert d_lang["prefs"]["target_lang"] == "custom"
+        assert d_lang["prefs"]["target_langs"] == ["vi", "en"]
 
         # Empty message rejected
         r_empty = await client.post("/api/chat", json={"message": "   ", "session_id": "u1"})
         assert r_empty.status == 400
 
-        # Translation + auto_audio_urls + cached /api/audio/{token}
+        # Translation with default auto_audio=False -> auto_audio_urls=[] while on-demand /api/audio/{token} works & caches
         with (
             patch.object(teleweb.translator, "translate", new=AsyncMock(return_value=fake_result)),
             patch.object(teleweb.tts, "synthesize", new=AsyncMock(return_value=b"ID3FAKE_MP3")) as mock_tts,
@@ -141,7 +152,7 @@ async def test_teleweb_chat_commands_translation_and_cached_audio(tmp_path: Path
             assert len(d_chat["translations"]) == 1
             audio_url = d_chat["translations"][0]["audio_url"]
             assert audio_url and audio_url.startswith("/api/audio/")
-            assert d_chat["auto_audio_urls"] == [audio_url]
+            assert d_chat["auto_audio_urls"] == []
             assert d_chat["corrected_source_audio_url"].startswith("/api/audio/")
 
             r_audio_1 = await client.get(audio_url)
@@ -193,11 +204,14 @@ def test_cloud_env_settings_resolution(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("RENDER_EXTERNAL_URL", "https://milo-bot.onrender.com/")
     monkeypatch.setenv("TELEGRAM_MODE", "auto")
     monkeypatch.setenv("DATA_DIR", str(tmp_path / "cloud_data"))
+    monkeypatch.delenv("DEFAULT_AUTO_AUDIO", raising=False)
 
     settings = Settings.from_env()
     assert settings.web_host == "0.0.0.0"
     assert settings.web_port == 10000
     assert settings.data_dir == tmp_path / "cloud_data"
+    assert settings.default_auto_audio is False
+    assert settings.default_audio_lang_mode == "auto"
     assert settings.should_use_webhook() is True
     assert settings.full_webhook_url() == "https://milo-bot.onrender.com/telegram/webhook"
     assert len(settings.effective_webhook_secret()) == 32
@@ -265,19 +279,36 @@ async def test_teleweb_audio_lang_selection_speak_and_tts_variants(tmp_path: Pat
         assert r_cmd.status == 200
         d_cmd = await r_cmd.json()
         assert d_cmd["type"] == "command"
+        assert d_cmd["prefs"]["audio_lang_mode"] == "custom"
         assert d_cmd["prefs"]["audio_langs"] == ["en"]
         assert d_cmd["prefs"]["audio_voice"] == "male"
         assert d_cmd["prefs"]["audio_rate"] == "slow"
+        assert d_cmd["prefs"]["auto_audio"] is False
 
-        # Translation with audio_langs=['en'] only includes EN in auto_audio_urls, with voice/rate params
+        # Translation with audio_langs=['en'] and default auto_audio=False:
+        # auto_audio_urls is [], EN button has audio_url, ZH button is omitted (audio_url=None)
         with patch.object(teleweb.translator, "translate", new=AsyncMock(return_value=multi_result)):
             r_tr = await client.post("/api/chat", json={"message": "Xin chào", "session_id": "aud1"})
             assert r_tr.status == 200
             d_tr = await r_tr.json()
             assert len(d_tr["translations"]) == 2
             en_url = d_tr["translations"][0]["audio_url"]
-            assert "voice=male" in en_url and "rate=slow" in en_url
-            assert d_tr["auto_audio_urls"] == [en_url]
+            assert en_url and "voice=male" in en_url and "rate=slow" in en_url
+            assert d_tr["translations"][1]["audio_url"] is None
+            assert d_tr["auto_audio_urls"] == []
+
+        # Turning on auto_audio includes ONLY EN in auto_audio_urls
+        await client.post("/api/prefs", json={"session_id": "aud1", "auto_audio": True})
+        with patch.object(teleweb.translator, "translate", new=AsyncMock(return_value=multi_result)):
+            r_tr_on = await client.post("/api/chat", json={"message": "Xin chào", "session_id": "aud1"})
+            assert r_tr_on.status == 200
+            d_tr_on = await r_tr_on.json()
+            assert d_tr_on["auto_audio_urls"] == [en_url]
+
+        # /audio auto restores audio_lang_mode='auto'
+        r_auto = await client.post("/api/chat", json={"message": "/audio auto", "session_id": "aud1"})
+        assert r_auto.status == 200
+        assert (await r_auto.json())["prefs"]["audio_lang_mode"] == "auto"
 
         # /api/audio/{token}?voice=male&rate=slow forwards voice & rate and caches separately
         with patch.object(teleweb.tts, "synthesize", new=AsyncMock(return_value=b"ID3_MALE_SLOW")) as mock_tts:
