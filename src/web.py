@@ -180,7 +180,14 @@ class TeleWebApp:
         app.router.add_post(normalized_path, handle_telegram_webhook)
 
     def build_aiohttp_app(self) -> web.Application:
-        app = web.Application()
+        @web.middleware
+        async def _static_no_cache(request: web.Request, handler):
+            resp = await handler(request)
+            if request.path == "/" or request.path.startswith("/static/"):
+                resp.headers.setdefault("Cache-Control", "no-cache, must-revalidate")
+            return resp
+
+        app = web.Application(middlewares=[_static_no_cache])
         app.router.add_get("/", self.handle_index)
         app.router.add_get("/api/health", self.handle_health)
         app.router.add_get("/api/status", self.handle_status)
